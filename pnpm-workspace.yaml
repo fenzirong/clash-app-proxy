@@ -7,3 +7,12 @@
 # (equivalent to `pnpm install --allow-build esbuild`).
 allowBuilds:
   esbuild: true
+
+# This repo is a single package, but the `packages` field is mandatory: pnpm 9
+# (the version pinned in .github/workflows/build.yml) aborts with
+# "ERROR packages field missing or empty" as soon as a workspace file exists —
+# including from `setup-node`'s `cache: pnpm` probe, which runs
+# `pnpm store path` before any install step. Listing the root keeps the file
+# valid for pnpm 9 and pnpm 12 alike.
+packages:
+  - '.'

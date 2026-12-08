@@ -1,0 +1,786 @@
+/**
+ * Profiles — subscription library, raw YAML editor and runtime-config viewer.
+ *
+ * Owned by Worker D. The runtime-config viewer is the trust-building screen of
+ * this app: it shows the *merged* config Mihomo actually loads, including the
+ * `PROCESS-NAME` / `PROCESS-PATH` rules the per-app engine injected.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  Eye,
+  FileCode2,
+  FileText,
+  Link2,
+  Loader2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react';
+
+import { tauriApi } from '../services/tauriApi';
+import type { ProfileItem } from '../types/clash';
+
+/* ------------------------------------------------------------------------- *
+ * Local helpers
+ * ------------------------------------------------------------------------- */
+
+type ModalKind = 'url' | 'yaml' | 'edit' | 'runtime' | null;
+
+function errorText(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  return '操作失败，请确认 Mihomo 内核正在运行';
+}
+
+function formatWhen(iso: string): string {
+  const stamp = Date.parse(iso);
+  if (Number.isNaN(stamp)) return iso;
+  const minutes = Math.round((Date.now() - stamp) / 60_000);
+  if (minutes < 1) return '刚刚';
+  if (minutes < 60) return `${minutes} 分钟前`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `${hours} 小时前`;
+  const days = Math.round(hours / 24);
+  if (days < 30) return `${days} 天前`;
+  return new Date(stamp).toLocaleDateString('zh-CN');
+}
+
+function looksLikeUrl(value: string): boolean {
+  return /^https?:\/\/\S+$/i.test(value.trim());
+}
+
+/* ------------------------------------------------------------------------- *
+ * Modal shell
+ * ------------------------------------------------------------------------- */
+
+interface ModalProps {
+  title: string;
+  subtitle?: string;
+  onClose: () => void;
+  children: ReactNode;
+  footer?: ReactNode;
+  wide?: boolean;
+}
+
+function Modal({ title, subtitle, onClose, children, footer, wide }: ModalProps) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  return (
+    <div
+      role="presentation"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 backdrop-blur-sm sm:items-center sm:p-6"
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        onClick={(event) => event.stopPropagation()}
+        className={[
+          'card flex max-h-[88vh] w-full flex-col overflow-hidden animate-slide-up',
+          wide ? 'sm:max-w-3xl' : 'sm:max-w-lg',
+        ].join(' ')}
+      >
+        <div className="flex items-start gap-3 border-b border-border px-4 py-3">
+          <div className="mr-auto min-w-0">
+            <h2 className="truncate text-sm font-semibold leading-tight">{title}</h2>
+            {subtitle && (
+              <p className="mt-0.5 truncate text-[11px] text-muted-foreground">{subtitle}</p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="btn btn-ghost -mr-1 -mt-1 size-7 p-0"
+          >
+            <X className="size-4" strokeWidth={2} />
+          </button>
+        </div>
+
+        <div className="scroll-area scroll-area-thin flex-1 overflow-auto px-4 py-4">{children}</div>
+
+        {footer && (
+          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border px-4 py-3">
+            {footer}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------------- *
+ * Page
+ * ------------------------------------------------------------------------- */
+
+export default function Profiles() {
+  const [profiles, setProfiles] = useState<ProfileItem[] | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [modal, setModal] = useState<ModalKind>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+
+  const [urlName, setUrlName] = useState('');
+  const [urlValue, setUrlValue] = useState('');
+  const [yamlName, setYamlName] = useState('');
+  const [yamlValue, setYamlValue] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const [editId, setEditId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [editLoading, setEditLoading] = useState(false);
+  const [editSaving, setEditSaving] = useState(false);
+
+  const [runtimeYaml, setRuntimeYaml] = useState('');
+  const [runtimeLoading, setRuntimeLoading] = useState(false);
+
+  const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const notify = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
+    setToast({ text, tone });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    },
+    [],
+  );
+
+  /* ---- data ------------------------------------------------------------ */
+
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const list = await tauriApi.listProfiles();
+      setProfiles(list);
+      setError(null);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const active = profiles?.find((profile) => profile.active) ?? null;
+
+  /* ---- mutations ------------------------------------------------------- */
+
+  const closeModal = useCallback(() => {
+    setModal(null);
+    setSubmitting(false);
+    setEditId(null);
+    setEditLoading(false);
+    setEditSaving(false);
+  }, []);
+
+  const submitUrl = useCallback(async () => {
+    if (!looksLikeUrl(urlValue)) {
+      notify('请填写以 http:// 或 https:// 开头的订阅链接', 'err');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const created = await tauriApi.importProfileUrl(
+        urlName.trim() || '新建订阅',
+        urlValue.trim(),
+      );
+      window.dispatchEvent(new Event('clash-state-changed'));
+      await load(true);
+      notify(`已导入订阅「${created.name}」`);
+      setUrlName('');
+      setUrlValue('');
+      closeModal();
+    } catch (err) {
+      notify(errorText(err), 'err');
+    } finally {
+      setSubmitting(false);
+    }
+  }, [closeModal, load, notify, urlName, urlValue]);
+
+  const submitYaml = useCallback(async () => {
+    if (yamlValue.trim().length < 16) {
+      notify('YAML 内容过短，请粘贴完整的 Clash 配置', 'err');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const created = await tauriApi.importProfileYaml(yamlName.trim() || '本地配置', yamlValue);
+      window.dispatchEvent(new Event('clash-state-changed'));
+      await load(true);
+      notify(`已导入「${created.name}」· ${created.nodeCount} 节点 / ${created.ruleCount} 规则`);
+      setYamlName('');
+      setYamlValue('');
+      closeModal();
+    } catch (err) {
+      notify(errorText(err), 'err');
+    } finally {
+      setSubmitting(false);
+    }
+  }, [closeModal, load, notify, yamlName, yamlValue]);
+
+  const activate = useCallback(
+    async (profile: ProfileItem) => {
+      if (profile.active) return;
+      setBusyId(profile.id);
+      try {
+        await tauriApi.activateProfile(profile.id);
+        window.dispatchEvent(new Event('clash-state-changed'));
+        await load(true);
+        notify(`已切换到「${profile.name}」`);
+      } catch (err) {
+        notify(errorText(err), 'err');
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [load, notify],
+  );
+
+  const remove = useCallback(
+    async (profile: ProfileItem) => {
+      if (confirmId !== profile.id) {
+        setConfirmId(profile.id);
+        window.setTimeout(
+          () => setConfirmId((prev) => (prev === profile.id ? null : prev)),
+          3500,
+        );
+        return;
+      }
+      setConfirmId(null);
+      setBusyId(profile.id);
+      try {
+        await tauriApi.deleteProfile(profile.id);
+        window.dispatchEvent(new Event('clash-state-changed'));
+        await load(true);
+        notify(`已删除「${profile.name}」`);
+      } catch (err) {
+        notify(errorText(err), 'err');
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [confirmId, load, notify],
+  );
+
+  const openEditor = useCallback(
+    async (profile: ProfileItem) => {
+      setModal('edit');
+      setEditId(profile.id);
+      setEditName(profile.name);
+      setEditContent('');
+      setEditLoading(true);
+      try {
+        const content = await tauriApi.getProfileContent(profile.id);
+        setEditContent(content);
+      } catch (err) {
+        notify(errorText(err), 'err');
+        setModal(null);
+      } finally {
+        setEditLoading(false);
+      }
+    },
+    [notify],
+  );
+
+  const saveEditor = useCallback(async () => {
+    if (!editId) return;
+    setEditSaving(true);
+    try {
+      await tauriApi.saveProfileContent(editId, editContent);
+      window.dispatchEvent(new Event('clash-state-changed'));
+      await load(true);
+      notify('YAML 已保存，重新激活配置后生效');
+      closeModal();
+    } catch (err) {
+      notify(errorText(err), 'err');
+    } finally {
+      setEditSaving(false);
+    }
+  }, [closeModal, editContent, editId, load, notify]);
+
+  const openRuntime = useCallback(async () => {
+    setModal('runtime');
+    setRuntimeLoading(true);
+    try {
+      const yaml = await tauriApi.getRuntimeConfigYaml();
+      setRuntimeYaml(yaml);
+    } catch (err) {
+      notify(errorText(err), 'err');
+      setModal(null);
+    } finally {
+      setRuntimeLoading(false);
+    }
+  }, [notify]);
+
+  const copyRuntime = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(runtimeYaml);
+      notify('运行时配置已复制到剪贴板');
+    } catch {
+      notify('剪贴板不可用，请手动选择文本复制', 'err');
+    }
+  }, [notify, runtimeYaml]);
+
+  /* ---- render ---------------------------------------------------------- */
+
+  return (
+    <div className="scroll-area h-full">
+      <div className="mx-auto w-full max-w-[1100px] px-4 py-4 sm:px-6 sm:py-5">
+        {/* header */}
+        <div className="flex flex-wrap items-start gap-3">
+          <div className="mr-auto min-w-0">
+            <h1 className="text-lg leading-tight">配置</h1>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              {active ? `当前生效：${active.name}` : '尚未激活任何配置'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void load()}
+              disabled={loading}
+            >
+              <RefreshCw
+                className={loading ? 'size-4 animate-spin' : 'size-4'}
+                strokeWidth={1.9}
+              />
+              刷新
+            </button>
+            <button type="button" className="btn btn-secondary" onClick={() => setModal('yaml')}>
+              <FileCode2 className="size-4" strokeWidth={1.9} />
+              粘贴 YAML
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => setModal('url')}>
+              <Link2 className="size-4" strokeWidth={1.9} />
+              订阅导入
+            </button>
+          </div>
+        </div>
+
+        {/* runtime config entry */}
+        <button
+          type="button"
+          onClick={() => void openRuntime()}
+          className="card card-hover mt-4 flex w-full items-center gap-3 px-3 py-2.5 text-left"
+        >
+          <span className="grid size-8 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
+            <Eye className="size-4" strokeWidth={1.9} />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium">查看合并后运行时配置</span>
+            <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+              含应用分流规则（PROCESS-NAME / PROCESS-PATH）、端口与 TUN 设置
+            </span>
+          </span>
+          <span className="badge badge-proxy shrink-0">含应用分流</span>
+        </button>
+
+        {error && (
+          <div className="mt-3 flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+            <AlertCircle className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} />
+            <span className="min-w-0 break-words">{error}</span>
+          </div>
+        )}
+
+        {/* list */}
+        {loading && !profiles ? (
+          <div className="mt-4 space-y-2">
+            {Array.from({ length: 3 }, (_, index) => (
+              <div
+                key={index}
+                className="h-[104px] animate-pulse-soft rounded-lg border border-border bg-card"
+              />
+            ))}
+          </div>
+        ) : !profiles || profiles.length === 0 ? (
+          <div className="mt-4 flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border py-14 text-center">
+            <FileText className="size-7 text-muted-foreground" strokeWidth={1.6} />
+            <p className="text-sm">还没有任何配置</p>
+            <p className="max-w-sm px-4 text-xs text-muted-foreground">
+              用「订阅导入」从机场链接拉取，或直接粘贴一段 Clash YAML 开始。
+            </p>
+            <div className="mt-1 flex gap-2">
+              <button type="button" className="btn btn-primary" onClick={() => setModal('url')}>
+                <Plus className="size-4" strokeWidth={2} /> 订阅导入
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => setModal('yaml')}>
+                <FileCode2 className="size-4" strokeWidth={2} /> 粘贴 YAML
+              </button>
+            </div>
+          </div>
+        ) : (
+          <ul className="mt-4 space-y-2">
+            {profiles.map((profile) => {
+              const busy = busyId === profile.id;
+              const arming = confirmId === profile.id;
+              return (
+                <li
+                  key={profile.id}
+                  className={[
+                    'card px-3 py-3 transition sm:px-4',
+                    profile.active ? 'ring-1 ring-primary/40' : '',
+                  ].join(' ')}
+                >
+                  <div className="flex items-start gap-3">
+                    <span
+                      className={[
+                        'grid size-9 shrink-0 place-items-center rounded-md',
+                        profile.active
+                          ? 'bg-primary/10 text-primary'
+                          : 'bg-secondary text-muted-foreground',
+                      ].join(' ')}
+                    >
+                      <FileText className="size-4" strokeWidth={1.9} />
+                    </span>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="truncate text-sm font-semibold">{profile.name}</h3>
+                        {profile.active && (
+                          <span className="badge badge-proxy">
+                            <Check className="size-3" strokeWidth={3} /> 使用中
+                          </span>
+                        )}
+                        <span className="badge bg-secondary text-muted-foreground">
+                          {profile.url ? '订阅' : '本地'}
+                        </span>
+                      </div>
+
+                      {profile.url && (
+                        <p
+                          className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground"
+                          title={profile.url}
+                        >
+                          {profile.url}
+                        </p>
+                      )}
+
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-mono text-foreground">{profile.nodeCount}</span> 节点
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-mono text-foreground">{profile.ruleCount}</span> 规则
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <Clock className="size-3" strokeWidth={2} />
+                          {formatWhen(profile.updatedAt)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* actions */}
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        className={profile.active ? 'btn btn-secondary' : 'btn btn-primary'}
+                        disabled={profile.active || busy}
+                        onClick={() => void activate(profile)}
+                      >
+                        {busy && !arming ? (
+                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />
+                        ) : (
+                          <CheckCircle2 className="size-3.5" strokeWidth={2} />
+                        )}
+                        {profile.active ? '已激活' : '激活'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        title="编辑原始 YAML"
+                        disabled={busy}
+                        onClick={() => void openEditor(profile)}
+                      >
+                        <Pencil className="size-3.5" strokeWidth={2} />
+                        <span className="hidden sm:inline">编辑</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={arming ? 'btn btn-danger' : 'btn btn-ghost'}
+                        disabled={busy}
+                        onClick={() => void remove(profile)}
+                      >
+                        {busy && arming ? (
+                          <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />
+                        ) : (
+                          <Trash2 className="size-3.5" strokeWidth={2} />
+                        )}
+                        <span className="hidden sm:inline">{arming ? '确认删除' : '删除'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <p
+                    className="mt-2 truncate border-t border-border pt-2 font-mono text-[10px] text-muted-foreground/80"
+                    title={profile.filePath}
+                  >
+                    {profile.filePath}
+                  </p>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {/* toast */}
+        {toast && (
+          <div
+            className={[
+              'fixed bottom-4 left-1/2 z-[60] -translate-x-1/2 rounded-md border px-3 py-2 text-xs shadow-pop animate-slide-up',
+              toast.tone === 'ok'
+                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+            ].join(' ')}
+          >
+            {toast.text}
+          </div>
+        )}
+
+        {/* ---- import from URL ---- */}
+        {modal === 'url' && (
+          <Modal
+            title="从订阅链接导入"
+            subtitle="支持 Clash / Mihomo 订阅（YAML 或 base64 节点列表）"
+            onClose={closeModal}
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={closeModal}
+                  disabled={submitting}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void submitUrl()}
+                  disabled={submitting}
+                >
+                  {submitting && <Loader2 className="size-4 animate-spin" strokeWidth={2.2} />}
+                  导入
+                </button>
+              </>
+            }
+          >
+            <div className="space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-xs font-medium text-muted-foreground">
+                  名称（可选）
+                </span>
+                <input
+                  className="input"
+                  value={urlName}
+                  onChange={(event) => setUrlName(event.target.value)}
+                  placeholder="例如：机场 A"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs font-medium text-muted-foreground">
+                  订阅链接
+                </span>
+                <input
+                  className="input font-mono text-xs"
+                  value={urlValue}
+                  onChange={(event) => setUrlValue(event.target.value)}
+                  placeholder="https://example.com/api/v1/client/subscribe?token=…"
+                  spellCheck={false}
+                  autoFocus
+                />
+              </label>
+              <p className="rounded-md bg-secondary px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                导入后配置写入应用数据目录，激活后才会生成运行时配置。订阅链接中的 token 只保存在本机。
+              </p>
+            </div>
+          </Modal>
+        )}
+
+        {/* ---- paste YAML ---- */}
+        {modal === 'yaml' && (
+          <Modal
+            title="粘贴 YAML 导入"
+            subtitle="适合手动维护的本地配置"
+            onClose={closeModal}
+            wide
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={closeModal}
+                  disabled={submitting}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void submitYaml()}
+                  disabled={submitting}
+                >
+                  {submitting && <Loader2 className="size-4 animate-spin" strokeWidth={2.2} />}
+                  保存配置
+                </button>
+              </>
+            }
+          >
+            <div className="space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-xs font-medium text-muted-foreground">名称</span>
+                <input
+                  className="input"
+                  value={yamlName}
+                  onChange={(event) => setYamlName(event.target.value)}
+                  placeholder="例如：本地规则集"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs font-medium text-muted-foreground">
+                  Clash YAML
+                </span>
+                <textarea
+                  className="input h-64 resize-y font-mono text-[11px] leading-relaxed"
+                  value={yamlValue}
+                  onChange={(event) => setYamlValue(event.target.value)}
+                  placeholder={'mixed-port: 7890\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT'}
+                  spellCheck={false}
+                />
+              </label>
+            </div>
+          </Modal>
+        )}
+
+        {/* ---- edit YAML ---- */}
+        {modal === 'edit' && (
+          <Modal
+            title={`编辑原始配置${editName ? ` · ${editName}` : ''}`}
+            subtitle="保存后需要重新激活该配置才会应用到内核"
+            onClose={closeModal}
+            wide
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={closeModal}
+                  disabled={editSaving}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void saveEditor()}
+                  disabled={editSaving || editLoading || !editContent.trim()}
+                >
+                  {editSaving ? (
+                    <Loader2 className="size-4 animate-spin" strokeWidth={2.2} />
+                  ) : (
+                    <Check className="size-4" strokeWidth={2.2} />
+                  )}
+                  保存
+                </button>
+              </>
+            }
+          >
+            {editLoading ? (
+              <div className="flex h-64 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" strokeWidth={2} /> 读取配置内容…
+              </div>
+            ) : (
+              <textarea
+                className="input h-[52vh] resize-y font-mono text-[11px] leading-relaxed"
+                value={editContent}
+                onChange={(event) => setEditContent(event.target.value)}
+                spellCheck={false}
+              />
+            )}
+          </Modal>
+        )}
+
+        {/* ---- runtime config viewer ---- */}
+        {modal === 'runtime' && (
+          <Modal
+            title="合并后运行时配置"
+            subtitle="Mihomo 实际加载的内容 · 顶部为应用分流注入规则"
+            onClose={closeModal}
+            wide
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void openRuntime()}
+                  disabled={runtimeLoading}
+                >
+                  <RefreshCw
+                    className={runtimeLoading ? 'size-4 animate-spin' : 'size-4'}
+                    strokeWidth={2}
+                  />
+                  重新读取
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void copyRuntime()}
+                  disabled={!runtimeYaml}
+                >
+                  <Copy className="size-4" strokeWidth={2} />
+                  复制
+                </button>
+                <button type="button" className="btn btn-primary" onClick={closeModal}>
+                  关闭
+                </button>
+              </>
+            }
+          >
+            {runtimeLoading ? (
+              <div className="flex h-64 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" strokeWidth={2} /> 生成运行时配置…
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="badge badge-proxy">含应用分流规则</span>
+                  <span className="badge bg-secondary text-muted-foreground">
+                    {runtimeYaml.split('\n').length} 行
+                  </span>
+                </div>
+                <pre className="scroll-area scroll-area-thin max-h-[52vh] selectable overflow-auto rounded-md border border-border bg-secondary/60 p-3 font-mono text-[11px] leading-relaxed text-foreground">
+                  <code>{runtimeYaml || '（空）'}</code>
+                </pre>
+              </div>
+            )}
+          </Modal>
+        )}
+      </div>
+    </div>
+  );
+}

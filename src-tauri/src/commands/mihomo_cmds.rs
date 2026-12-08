@@ -1,0 +1,95 @@
+//! Mihomo external-controller commands.
+//!
+//! The controller at `http://127.0.0.1:<controller_port>` refuses cross-origin
+//! requests, and on Android the WebView origin is `tauri://localhost` — so the
+//! frontend cannot call it directly. Every controller read/write therefore goes
+//! through Rust, which also lets us inject the `secret` header without exposing
+//! it to JavaScript.
+//!
+//! Shapes marked `any` in the architecture contract are returned as
+//! [`serde_json::Value`]: the controller's own JSON is forwarded verbatim so the
+//! UI keeps working when Mihomo adds fields. `mihomo_get_traffic_snapshot` is
+//! also a `Value` because the core already serialises its typed
+//! `models::TrafficSnapshot` (`{ up, down, upTotal, downTotal }`) — re-parsing it
+//! here would only add a failure mode.
+//!
+//! Parameter mapping (checked against `src/services/tauriApi.ts`):
+//!
+//! | frontend call                                        | Rust parameters             |
+//! |------------------------------------------------------|-----------------------------|
+//! | `mihomo_select_proxy({ group, name })`               | `group`, `name`             |
+//! | `mihomo_test_delay({ name, url, timeoutMs })`        | `name`, `url`, `timeout_ms` |
+//! | `mihomo_close_connection({ id })`                    | `id`                        |
+
+use tauri::State;
+
+use crate::core::AppState;
+
+/// `GET /proxies` — every proxy group and node, keyed by name.
+#[tauri::command]
+pub async fn mihomo_get_proxies(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state.mihomo_get_proxies().await
+}
+
+/// `PUT /proxies/{group}` — switch a Selector group to `name`.
+#[tauri::command]
+pub async fn mihomo_select_proxy(
+    state: State<'_, AppState>,
+    group: String,
+    name: String,
+) -> Result<bool, String> {
+    state.mihomo_select_proxy(group, name).await
+}
+
+/// `GET /proxies/{name}/delay?url=…&timeout=…` — one latency probe.
+///
+/// Returns the delay in milliseconds; `0` means the probe failed or timed out
+/// (which the UI renders as a timeout badge rather than an error banner).
+#[tauri::command]
+pub async fn mihomo_test_delay(
+    state: State<'_, AppState>,
+    name: String,
+    url: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<u32, String> {
+    state.mihomo_test_delay(name, url, timeout_ms).await
+}
+
+/// `GET /rules` — the rule list in evaluation order, including the injected
+/// per-app `PROCESS-NAME` block at the top.
+#[tauri::command]
+pub async fn mihomo_get_rules(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state.mihomo_get_rules().await
+}
+
+/// `GET /connections` — live connections with totals.
+#[tauri::command]
+pub async fn mihomo_get_connections(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state.mihomo_get_connections().await
+}
+
+/// `DELETE /connections/{id}` — close one connection.
+#[tauri::command]
+pub async fn mihomo_close_connection(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    state.mihomo_close_connection(id).await
+}
+
+/// `DELETE /connections` — close everything.
+#[tauri::command]
+pub async fn mihomo_close_all_connections(state: State<'_, AppState>) -> Result<bool, String> {
+    state.mihomo_close_all_connections().await
+}
+
+/// Traffic sample computed from the controller's byte counters, expressed as
+/// bytes/second plus lifetime totals: `{ up, down, upTotal, downTotal }`.
+#[tauri::command]
+pub async fn mihomo_get_traffic_snapshot(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state.mihomo_get_traffic_snapshot().await
+}

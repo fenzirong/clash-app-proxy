@@ -1,0 +1,54 @@
+[package]
+name = "clash-app-proxy"
+version = "0.1.0"
+description = "A modern cross-platform Clash GUI client with rule-mode per-app proxy routing"
+authors = ["Clash App Proxy contributors"]
+edition = "2021"
+rust-version = "1.77.2"
+license = "MIT"
+
+[lib]
+# Tauri v2 requires the mobile entry point to live in a library crate.
+# staticlib -> Android/iOS, cdylib -> dynamic loading, rlib -> desktop binary.
+name = "clash_app_proxy_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+directories = "5"
+thiserror = "2"
+log = "0.4"
+once_cell = "1"
+
+# Desktop-only dependencies: `sysinfo` for process discovery, `rfd` for native
+# file dialogs. Neither is available on Android/iOS.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+sysinfo = "0.32"
+rfd = "0.15"
+
+# Windows-only: registry access for system proxy and autostart entries.
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+
+[features]
+# Used for production builds so the bundled frontend is served instead of devUrl.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

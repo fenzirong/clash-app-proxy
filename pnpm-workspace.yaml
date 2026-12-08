@@ -1,0 +1,9 @@
+# pnpm settings live here (pnpm >= 10 no longer reads the "pnpm" key in
+# package.json). esbuild ships a native binary through a postinstall script, so
+# it must be explicitly allowed or `pnpm install` fails with
+# ERR_PNPM_IGNORED_BUILDS and Vite cannot start.
+#
+# pnpm >= 12 reads `allowBuilds` as a package -> bool mapping
+# (equivalent to `pnpm install --allow-build esbuild`).
+allowBuilds:
+  esbuild: true

@@ -1,0 +1,360 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ------------------------------------------------------------------------- *
+ * Design tokens — Clash Verge Rev / Nyanpasu inspired.
+ * Every colour is an HSL triple (no `hsl()` wrapper) so Tailwind can append
+ * an alpha channel: `hsl(var(--c-primary) / <alpha-value>)`.
+ * Keep in sync with tailwind.config.js.
+ * ------------------------------------------------------------------------- */
+@layer base {
+  :root {
+    /* surfaces */
+    --c-bg: 220 20% 97%;
+    --c-surface: 0 0% 100%;
+    --c-surface-hover: 220 20% 96%;
+    --c-surface-2: 220 16% 94%;
+    --c-surface-3: 220 14% 88%;
+    --c-border: 220 14% 89%;
+    --c-border-strong: 220 12% 78%;
+
+    /* text */
+    --c-text: 222 24% 12%;
+    --c-text-2: 220 9% 42%;
+    --c-text-3: 220 9% 58%;
+
+    /* brand */
+    --c-primary: 217 91% 55%;
+    --c-primary-hover: 217 91% 47%;
+    --c-primary-active: 217 91% 42%;
+    --c-primary-soft: 217 91% 96%;
+    --c-primary-foreground: 0 0% 100%;
+    --c-accent: 187 92% 44%;
+
+    /* status */
+    --c-success: 152 60% 40%;
+    --c-warning: 33 92% 48%;
+    --c-danger: 0 76% 55%;
+    --c-info: 199 89% 46%;
+    --c-proxy: 152 60% 40%;
+    --c-direct: 220 9% 55%;
+    --c-reject: 0 76% 55%;
+
+    --c-shadow: 220 40% 12%;
+
+    /* geometry */
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-xl: 20px;
+    --sidebar-w: 232px;
+    --bottom-nav-h: 60px;
+
+    --scrollbar-thumb: 220 12% 80%;
+    --scrollbar-thumb-hover: 220 10% 66%;
+
+    color-scheme: light;
+  }
+
+  .dark {
+    --c-bg: 224 24% 8%;
+    --c-surface: 224 22% 11%;
+    --c-surface-hover: 224 20% 14%;
+    --c-surface-2: 224 20% 15%;
+    --c-surface-3: 224 18% 20%;
+    --c-border: 224 16% 19%;
+    --c-border-strong: 224 14% 28%;
+
+    --c-text: 210 20% 96%;
+    --c-text-2: 216 12% 70%;
+    --c-text-3: 216 10% 55%;
+
+    --c-primary: 217 91% 60%;
+    --c-primary-hover: 217 91% 66%;
+    --c-primary-active: 217 91% 71%;
+    --c-primary-soft: 218 60% 18%;
+
+    --c-success: 152 55% 48%;
+    --c-warning: 35 92% 58%;
+    --c-danger: 0 78% 62%;
+    --c-info: 199 89% 58%;
+    --c-proxy: 152 55% 48%;
+    --c-direct: 216 10% 55%;
+    --c-reject: 0 78% 62%;
+
+    --c-shadow: 224 60% 2%;
+
+    --scrollbar-thumb: 224 14% 30%;
+    --scrollbar-thumb-hover: 224 12% 42%;
+
+    color-scheme: dark;
+  }
+
+  * {
+    border-color: hsl(var(--c-border));
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--scrollbar-thumb)) transparent;
+  }
+
+  html,
+  body {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    background-color: hsl(var(--c-bg));
+    color: hsl(var(--c-text));
+    font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, 'PingFang SC',
+      'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+    overflow: hidden; /* the app shell owns scrolling */
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+
+  #root {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    isolation: isolate;
+  }
+
+  /* Chrome-like app surface: text is not accidentally selected while dragging. */
+  body,
+  button,
+  [role='button'] {
+    user-select: none;
+  }
+
+  input,
+  textarea,
+  pre,
+  code,
+  [contenteditable='true'],
+  .selectable {
+    user-select: text;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  :focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px hsl(var(--c-primary) / 0.6);
+  }
+
+  ::selection {
+    background: hsl(var(--c-primary) / 0.24);
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Clean scrollbars (WebView2 / WebKit / Android WebView)
+ * ------------------------------------------------------------------------- */
+@layer base {
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background-color: hsl(var(--scrollbar-thumb));
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: hsl(var(--scrollbar-thumb-hover));
+  }
+
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  /* Reserve the gutter so page switches do not shift the layout. */
+  .scroll-area {
+    overflow: auto;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+  }
+
+  .scroll-area-thin::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Shared component primitives.
+ * These are the ONLY shared style contract between the four workers — extend
+ * with utility classes instead of editing these rules.
+ * ------------------------------------------------------------------------- */
+@layer components {
+  .card {
+    border-radius: var(--radius-lg);
+    border: 1px solid hsl(var(--c-border));
+    background-color: hsl(var(--c-surface));
+    color: hsl(var(--c-text));
+    box-shadow: 0 1px 2px 0 hsl(var(--c-shadow) / 0.06), 0 1px 3px 0 hsl(var(--c-shadow) / 0.1);
+  }
+
+  .card-hover {
+    transition: background-color 150ms ease;
+  }
+
+  .card-hover:hover {
+    background-color: hsl(var(--c-surface-hover));
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    white-space: nowrap;
+    border-radius: var(--radius-md);
+    padding: 0.375rem 0.75rem;
+    font-size: 14px;
+    font-weight: 500;
+    transition: background-color 150ms ease, color 150ms ease, opacity 150ms ease;
+  }
+
+  .btn:disabled {
+    pointer-events: none;
+    opacity: 0.45;
+  }
+
+  .btn-primary {
+    background-color: hsl(var(--c-primary));
+    color: hsl(var(--c-primary-foreground));
+  }
+
+  .btn-primary:hover {
+    background-color: hsl(var(--c-primary-hover));
+  }
+
+  .btn-primary:active {
+    background-color: hsl(var(--c-primary-active));
+  }
+
+  .btn-secondary {
+    background-color: hsl(var(--c-surface-2));
+    color: hsl(var(--c-text));
+  }
+
+  .btn-secondary:hover {
+    background-color: hsl(var(--c-surface-3));
+  }
+
+  .btn-ghost {
+    background-color: transparent;
+    color: hsl(var(--c-text));
+  }
+
+  .btn-ghost:hover {
+    background-color: hsl(var(--c-surface-2));
+  }
+
+  .btn-danger {
+    background-color: hsl(var(--c-danger));
+    color: #fff;
+  }
+
+  .input {
+    width: 100%;
+    border-radius: var(--radius-md);
+    border: 1px solid hsl(var(--c-border-strong));
+    background-color: hsl(var(--c-surface));
+    padding: 0.375rem 0.75rem;
+    font-size: 14px;
+  }
+
+  .input::placeholder {
+    color: hsl(var(--c-text-3));
+  }
+
+  .input:focus {
+    border-color: hsl(var(--c-primary));
+    outline: none;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: 9999px;
+    padding: 0.125rem 0.5rem;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1rem;
+  }
+
+  .badge-proxy {
+    background-color: hsl(var(--c-proxy) / 0.12);
+    color: hsl(var(--c-proxy));
+  }
+
+  .badge-direct {
+    background-color: hsl(var(--c-direct) / 0.12);
+    color: hsl(var(--c-direct));
+  }
+
+  .badge-reject {
+    background-color: hsl(var(--c-reject) / 0.12);
+    color: hsl(var(--c-reject));
+  }
+
+  .divider {
+    height: 1px;
+    width: 100%;
+    background-color: hsl(var(--c-border));
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Tauri window chrome helpers
+ * ------------------------------------------------------------------------- */
+@layer utilities {
+  [data-tauri-drag-region] {
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
+
+  [data-tauri-drag-region] a,
+  [data-tauri-drag-region] button,
+  [data-tauri-drag-region] input,
+  [data-tauri-drag-region] select {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+
+  .no-drag {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+
+  /* Safe-area padding for the Android / iOS bottom navigation. */
+  .pb-safe {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .pt-safe {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+}

@@ -101,6 +101,18 @@ const POLICY_OPTIONS: Array<{
   { value: 'reject', labelKey: 'appProxy.policy.reject', icon: Ban, tone: 'text-reject' },
 ];
 
+/**
+ * One-line explanation of what the user has to do next in each mode.
+ * `override` (自动) keeps the four-way policy pills, while `whitelist`
+ * (自定义通过) and `blacklist` (自定义直连) switch every row to a single
+ * one-click checkbox — so each hint names the exact control.
+ */
+const MODE_HINT_KEYS: Record<AppProxyMode, string> = {
+  override: 'appProxy.mode.overrideHint',
+  whitelist: 'appProxy.mode.whitelistHint',
+  blacklist: 'appProxy.mode.blacklistHint',
+};
+
 type FilterKey = 'all' | 'running' | 'browser' | 'dev' | 'chat' | 'game' | 'media';
 
 const FILTERS: Array<{ value: FilterKey; labelKey: string }> = [
@@ -355,6 +367,16 @@ export default function AppProxy() {
   }, [rows, search, filter, configuredOnly]);
 
   const configuredCount = draft?.rules.filter((rule) => rule.enabled).length ?? 0;
+
+  /**
+   * How many apps the current mode actually steers: 自定义通过 counts the enabled
+   * `proxy` rules, 自定义直连 counts every enabled rule (the engine forces all of
+   * them to DIRECT), and 自动 just mirrors the configured count.
+   */
+  const quickCheckedCount =
+    draft?.rules.filter(
+      (rule) => rule.enabled && (draft.mode === 'whitelist' ? rule.action === 'proxy' : true),
+    ).length ?? 0;
 
   /* -------------------------------------------------------------- preview */
 
@@ -633,6 +655,12 @@ export default function AppProxy() {
                   );
                 })}
               </div>
+
+              {/* what to do next, phrased per mode */}
+              <p className="mt-1.5 flex items-start gap-1 text-[10.5px] leading-snug text-muted-foreground">
+                <Info className="mt-px size-3 shrink-0" />
+                <span>{t(MODE_HINT_KEYS[draft.mode])}</span>
+              </p>
             </div>
           </section>
 
@@ -736,6 +764,27 @@ export default function AppProxy() {
                 <span className="ml-auto text-[10.5px] text-muted-foreground">
                   {t('appProxy.totalApps', { count: visibleRows.length })}
                 </span>
+
+                {draft.mode !== 'override' && (
+                  <span
+                    className={`rounded-full border px-2 py-[2px] text-[10px] font-medium ${
+                      draft.mode === 'whitelist'
+                        ? 'border-proxy/35 bg-proxy/10 text-proxy'
+                        : 'border-direct/35 bg-direct/10 text-direct'
+                    }`}
+                    title={
+                      draft.mode === 'whitelist'
+                        ? t('appProxy.quick.passHint')
+                        : t('appProxy.quick.directHint')
+                    }
+                  >
+                    {draft.mode === 'whitelist'
+                      ? t('appProxy.quick.pass')
+                      : t('appProxy.quick.direct')}
+                    {' · '}
+                    {t('appProxy.quick.count', { count: quickCheckedCount })}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -868,7 +917,17 @@ export default function AppProxy() {
                     row={row}
                     groupNames={groupNames}
                     dimmed={!draft.enabled}
+                    mode={draft.mode}
                     onPolicy={(action) => upsertPolicy(row, action)}
+                    onQuickToggle={(checked) => {
+                      if (!checked) {
+                        removeRule(row.processName);
+                        return;
+                      }
+                      // 自定义通过 = route this app through the proxy;
+                      // 自定义直连 = force this app to bypass the proxy.
+                      upsertPolicy(row, draft.mode === 'whitelist' ? 'proxy' : 'direct');
+                    }}
                     onTargetGroup={(group) =>
                       updateRule(row.processName, {
                         targetGroup: group,
@@ -1058,7 +1117,9 @@ interface AppRowItemProps {
   row: AppRow;
   groupNames: string[];
   dimmed: boolean;
+  mode: AppProxyMode;
   onPolicy: (action: AppRuleAction) => void;
+  onQuickToggle: (checked: boolean) => void;
   onTargetGroup: (group: string) => void;
   onMatchByPath: (value: boolean) => void;
   onRemove: () => void;
@@ -1068,7 +1129,9 @@ function AppRowItem({
   row,
   groupNames,
   dimmed,
+  mode,
   onPolicy,
+  onQuickToggle,
   onTargetGroup,
   onMatchByPath,
   onRemove,
@@ -1077,6 +1140,28 @@ function AppRowItem({
   const rule = row.rule;
   const CategoryIcon = CATEGORY_ICONS[row.category] ?? Boxes;
   const accent = appAccent(row.displayName);
+
+  /**
+   * 自动 keeps the four-way policy pills; the two custom modes collapse to one
+   * checkbox per row, because their whole point is a single yes/no decision:
+   * 「通过代理」for the whitelist, 「强制直连」for the blacklist.
+   */
+  const quickMode = mode !== 'override';
+  const quickChecked = Boolean(
+    rule?.enabled && (mode === 'whitelist' ? rule.action === 'proxy' : true),
+  );
+  const quickLabel = mode === 'whitelist' ? t('appProxy.quick.pass') : t('appProxy.quick.direct');
+  const quickHint = mode === 'whitelist' ? t('appProxy.quick.passHint') : t('appProxy.quick.directHint');
+  const quickTone =
+    mode === 'whitelist'
+      ? {
+          on: 'border-proxy/45 bg-proxy/10 text-proxy',
+          knob: 'border-proxy bg-proxy',
+        }
+      : {
+          on: 'border-direct/45 bg-direct/10 text-direct',
+          knob: 'border-direct bg-direct',
+        };
 
   return (
     <li
@@ -1122,29 +1207,58 @@ function AppRowItem({
           </div>
         </div>
 
-        {/* 4-way policy pills */}
-        <div className="flex items-center gap-0.5 rounded-md bg-secondary p-0.5">
-          {POLICY_OPTIONS.map((option) => {
-            const active = rule?.action === option.value;
-            const Icon = option.icon;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                onClick={() => onPolicy(option.value)}
-                title={t(option.labelKey)}
-                className={`flex items-center gap-1 rounded-[5px] px-1.5 py-[3px] text-[10.5px] font-medium transition-colors ${
-                  active
-                    ? `bg-card shadow-sm ${option.tone}`
-                    : 'text-muted-foreground hover:text-foreground'
+        {/* 自动 → 4-way policy pills · 自定义通过 / 自定义直连 → one-click checkbox */}
+        {quickMode ? (
+          <button
+            type="button"
+            role="switch"
+            aria-checked={quickChecked}
+            aria-label={`${row.displayName} ${quickLabel}`}
+            title={quickHint}
+            onClick={() => onQuickToggle(!quickChecked)}
+            className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2 py-[5px] text-[11px] font-medium transition-colors ${
+              quickChecked
+                ? quickTone.on
+                : 'border-border bg-secondary/50 text-muted-foreground hover:border-input hover:text-foreground'
+            }`}
+          >
+            <span
+              className={`relative inline-flex h-[15px] w-[26px] shrink-0 items-center rounded-full border transition-colors ${
+                quickChecked ? quickTone.knob : 'border-input/60 bg-secondary-hover'
+              }`}
+            >
+              <span
+                className={`pointer-events-none block size-[11px] rounded-full bg-white shadow-sm transition-transform duration-200 ease-swift ${
+                  quickChecked ? 'translate-x-[12px]' : 'translate-x-[2px]'
                 }`}
-              >
-                <Icon className="size-2.5" strokeWidth={2.2} />
-                <span className="hidden sm:inline">{t(option.labelKey)}</span>
-              </button>
-            );
-          })}
-        </div>
+              />
+            </span>
+            {quickLabel}
+          </button>
+        ) : (
+          <div className="flex items-center gap-0.5 rounded-md bg-secondary p-0.5">
+            {POLICY_OPTIONS.map((option) => {
+              const active = rule?.action === option.value;
+              const Icon = option.icon;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  onClick={() => onPolicy(option.value)}
+                  title={t(option.labelKey)}
+                  className={`flex items-center gap-1 rounded-[5px] px-1.5 py-[3px] text-[10.5px] font-medium transition-colors ${
+                    active
+                      ? `bg-card shadow-sm ${option.tone}`
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <Icon className="size-2.5" strokeWidth={2.2} />
+                  <span className="hidden sm:inline">{t(option.labelKey)}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* per-app target group */}
         {rule?.action === 'proxy' && (

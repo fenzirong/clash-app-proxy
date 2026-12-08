@@ -44,6 +44,20 @@ const MODE_LABEL_KEYS: Record<AppProxyMode, string> = {
   blacklist: 'appProxy.mode.blacklist',
 };
 
+/** Mirrors the AppProxy cards: 自动 / 自定义通过 / 自定义直连. */
+const MODE_DESC_KEYS: Record<AppProxyMode, string> = {
+  override: 'appProxy.mode.overrideDesc',
+  whitelist: 'appProxy.mode.whitelistDesc',
+  blacklist: 'appProxy.mode.blacklistDesc',
+};
+
+/** Row badge text: the custom modes say exactly what checking the app does. */
+const MODE_QUICK_KEYS: Record<AppProxyMode, string> = {
+  override: 'appProxy.policy.label',
+  whitelist: 'appProxy.quick.pass',
+  blacklist: 'appProxy.quick.direct',
+};
+
 const MODE_TONE: Record<AppProxyMode, string> = {
   override: 'bg-primary/10 text-primary',
   whitelist: 'bg-success/10 text-success',
@@ -349,6 +363,13 @@ export default function Dashboard() {
             </span>
           </div>
 
+          {/* what the active mode means — same wording as the App Proxy cards */}
+          {appProxyConfig && (
+            <p className="-mt-1.5 mb-3 text-[10.5px] leading-snug text-muted-foreground">
+              {t(MODE_DESC_KEYS[appProxyConfig.mode])}
+            </p>
+          )}
+
           {/* rule-mode guard */}
           {proxyMode !== 'rule' && (
             <div className="mb-3 flex items-start gap-2 rounded-md border border-warning/35 bg-warning/[0.07] px-2.5 py-2">
@@ -393,16 +414,22 @@ export default function Dashboard() {
                     </span>
                     <span
                       className={`badge shrink-0 ${
-                        rule.action === 'proxy'
+                        appProxyConfig?.mode === 'whitelist'
                           ? 'badge-proxy'
-                          : rule.action === 'direct'
+                          : appProxyConfig?.mode === 'blacklist'
                             ? 'badge-direct'
-                            : rule.action === 'reject'
-                              ? 'badge-reject'
-                              : 'bg-secondary text-muted-foreground'
+                            : rule.action === 'proxy'
+                              ? 'badge-proxy'
+                              : rule.action === 'direct'
+                                ? 'badge-direct'
+                                : rule.action === 'reject'
+                                  ? 'badge-reject'
+                                  : 'bg-secondary text-muted-foreground'
                       }`}
                     >
-                      {t(`appProxy.policy.${rule.action}`)}
+                      {appProxyConfig && appProxyConfig.mode !== 'override'
+                        ? t(MODE_QUICK_KEYS[appProxyConfig.mode])
+                        : t(`appProxy.policy.${rule.action}`)}
                     </span>
                     <Switch
                       checked={rule.enabled}

@@ -1,9 +1,14 @@
 /**
- * Profiles — subscription library, raw YAML editor and runtime-config viewer.
+ * Profiles — 订阅库、流量配额、原始 YAML 编辑器与运行时配置查看器。
  *
- * Owned by Worker D. The runtime-config viewer is the trust-building screen of
- * this app: it shows the *merged* config Mihomo actually loads, including the
- * `PROCESS-NAME` / `PROCESS-PATH` rules the per-app engine injected.
+ * Clash Verge Rev / FlClash parity:
+ *  - 每个订阅卡片展示 quota 进度条、到期时间、更新间隔与机场后台链接
+ *  - 单条「更新订阅」+ 顶部「更新全部订阅」
+ *  - 「全局覆写配置 (Global Override YAML)」：合并到每次生成的运行时配置之上，
+ *    订阅更新后依然生效
+ *
+ * 运行时配置查看器是这一屏的信任锚点：它展示 Mihomo 真正加载的合并结果，
+ * 包含按应用分流注入的 `PROCESS-NAME` / `PROCESS-PATH` 规则。
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
@@ -13,6 +18,8 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
+  ExternalLink,
   Eye,
   FileCode2,
   FileText,
@@ -21,6 +28,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -32,7 +40,9 @@ import type { ProfileItem } from '../types/clash';
  * Local helpers
  * ------------------------------------------------------------------------- */
 
-type ModalKind = 'url' | 'yaml' | 'edit' | 'runtime' | null;
+type ModalKind = 'url' | 'yaml' | 'edit' | 'runtime' | 'override' | null;
+
+const DAY_MS = 86_400_000;
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -51,6 +61,72 @@ function formatWhen(iso: string): string {
   const days = Math.round(hours / 24);
   if (days < 30) return `${days} 天前`;
   return new Date(stamp).toLocaleDateString('zh-CN');
+}
+
+/** Quota values are bytes; the UI speaks GB like every airport dashboard. */
+function formatGigabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 GB';
+  const gb = bytes / 1024 ** 3;
+  if (gb >= 100) return `${Math.round(gb)} GB`;
+  if (gb >= 1) return `${gb.toFixed(1)} GB`;
+  const mb = bytes / 1024 ** 2;
+  return mb >= 1 ? `${mb.toFixed(0)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+interface TrafficInfo {
+  used: number;
+  total: number;
+  remaining: number;
+  percent: number;
+  unlimited: boolean;
+  barTone: string;
+}
+
+function trafficInfo(profile: ProfileItem): TrafficInfo | null {
+  const upload = profile.upload ?? 0;
+  const download = profile.download ?? 0;
+  const total = profile.total ?? 0;
+  if (total <= 0 && upload + download <= 0) return null;
+  const used = upload + download;
+  const unlimited = total <= 0;
+  const percent = unlimited ? 0 : Math.min(100, (used / total) * 100);
+  return {
+    used,
+    total,
+    remaining: Math.max(0, total - used),
+    percent,
+    unlimited,
+    barTone: percent >= 90 ? 'bg-rose-500' : percent >= 70 ? 'bg-amber-500' : 'bg-primary',
+  };
+}
+
+interface ExpireInfo {
+  label: string;
+  className: string;
+  days: number;
+}
+
+/** `expire` is a Unix epoch in **seconds**; 0 / absent means "never". */
+function expireInfo(expire: number | undefined): ExpireInfo | null {
+  if (!expire || expire <= 0) return null;
+  const stamp = expire * 1000;
+  const date = new Date(stamp).toLocaleDateString('zh-CN');
+  const days = Math.ceil((stamp - Date.now()) / DAY_MS);
+  if (days < 0) {
+    return {
+      label: `已过期 · ${date}`,
+      className: 'bg-rose-500/10 text-rose-600 dark:text-rose-400',
+      days,
+    };
+  }
+  if (days <= 7) {
+    return {
+      label: `${days} 天后到期 · ${date}`,
+      className: 'bg-amber-500/10 text-amber-600 dark:text-amber-400',
+      days,
+    };
+  }
+  return { label: `${date} 到期`, className: 'bg-secondary text-muted-foreground', days };
 }
 
 function looksLikeUrl(value: string): boolean {
@@ -151,6 +227,13 @@ export default function Profiles() {
   const [runtimeYaml, setRuntimeYaml] = useState('');
   const [runtimeLoading, setRuntimeLoading] = useState(false);
 
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [updatingAll, setUpdatingAll] = useState(false);
+
+  const [overrideYaml, setOverrideYaml] = useState('');
+  const [overrideLoading, setOverrideLoading] = useState(false);
+  const [overrideSaving, setOverrideSaving] = useState(false);
+
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const toastTimer = useRef<number | null>(null);
 
@@ -187,6 +270,7 @@ export default function Profiles() {
   }, [load]);
 
   const active = profiles?.find((profile) => profile.active) ?? null;
+  const urlProfiles = (profiles ?? []).filter((profile) => Boolean(profile.url));
 
   /* ---- mutations ------------------------------------------------------- */
 
@@ -196,6 +280,8 @@ export default function Profiles() {
     setEditId(null);
     setEditLoading(false);
     setEditSaving(false);
+    setOverrideLoading(false);
+    setOverrideSaving(false);
   }, []);
 
   const submitUrl = useCallback(async () => {
@@ -205,10 +291,7 @@ export default function Profiles() {
     }
     setSubmitting(true);
     try {
-      const created = await tauriApi.importProfileUrl(
-        urlName.trim() || '新建订阅',
-        urlValue.trim(),
-      );
+      const created = await tauriApi.importProfileUrl(urlName.trim() || '新建订阅', urlValue.trim());
       window.dispatchEvent(new Event('clash-state-changed'));
       await load(true);
       notify(`已导入订阅「${created.name}」`);
@@ -287,6 +370,38 @@ export default function Profiles() {
     [confirmId, load, notify],
   );
 
+  const refreshOne = useCallback(
+    async (profile: ProfileItem) => {
+      setUpdatingId(profile.id);
+      try {
+        const updated = await tauriApi.updateProfile(profile.id);
+        window.dispatchEvent(new Event('clash-state-changed'));
+        await load(true);
+        notify(`已更新「${updated.name}」· ${updated.nodeCount} 节点 / ${updated.ruleCount} 规则`);
+      } catch (err) {
+        notify(errorText(err), 'err');
+      } finally {
+        setUpdatingId(null);
+      }
+    },
+    [load, notify],
+  );
+
+  const refreshAll = useCallback(async () => {
+    setUpdatingAll(true);
+    try {
+      const list = await tauriApi.updateAllProfiles();
+      setProfiles(list);
+      window.dispatchEvent(new Event('clash-state-changed'));
+      await load(true);
+      notify(`已更新 ${list.filter((profile) => Boolean(profile.url)).length} 个订阅`);
+    } catch (err) {
+      notify(errorText(err), 'err');
+    } finally {
+      setUpdatingAll(false);
+    }
+  }, [load, notify]);
+
   const openEditor = useCallback(
     async (profile: ProfileItem) => {
       setModal('edit');
@@ -346,6 +461,34 @@ export default function Profiles() {
     }
   }, [notify, runtimeYaml]);
 
+  const openOverride = useCallback(async () => {
+    setModal('override');
+    setOverrideLoading(true);
+    try {
+      const yaml = await tauriApi.getGlobalOverrideYaml();
+      setOverrideYaml(yaml);
+    } catch (err) {
+      notify(errorText(err), 'err');
+      setModal(null);
+    } finally {
+      setOverrideLoading(false);
+    }
+  }, [notify]);
+
+  const saveOverride = useCallback(async () => {
+    setOverrideSaving(true);
+    try {
+      await tauriApi.saveGlobalOverrideYaml(overrideYaml);
+      window.dispatchEvent(new Event('clash-state-changed'));
+      notify('全局覆写配置已保存，下次应用内核配置时合并');
+      closeModal();
+    } catch (err) {
+      notify(errorText(err), 'err');
+    } finally {
+      setOverrideSaving(false);
+    }
+  }, [closeModal, notify, overrideYaml]);
+
   /* ---- render ---------------------------------------------------------- */
 
   return (
@@ -357,6 +500,7 @@ export default function Profiles() {
             <h1 className="text-lg leading-tight">配置</h1>
             <p className="mt-0.5 text-xs text-muted-foreground">
               {active ? `当前生效：${active.name}` : '尚未激活任何配置'}
+              {urlProfiles.length > 0 ? ` · ${urlProfiles.length} 个订阅可更新` : ''}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -366,11 +510,22 @@ export default function Profiles() {
               onClick={() => void load()}
               disabled={loading}
             >
-              <RefreshCw
-                className={loading ? 'size-4 animate-spin' : 'size-4'}
-                strokeWidth={1.9}
-              />
+              <RefreshCw className={loading ? 'size-4 animate-spin' : 'size-4'} strokeWidth={1.9} />
               刷新
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => void refreshAll()}
+              disabled={updatingAll || urlProfiles.length === 0}
+              title="逐个重新拉取带链接的订阅"
+            >
+              {updatingAll ? (
+                <Loader2 className="size-4 animate-spin" strokeWidth={1.9} />
+              ) : (
+                <Download className="size-4" strokeWidth={1.9} />
+              )}
+              更新全部订阅
             </button>
             <button type="button" className="btn btn-secondary" onClick={() => setModal('yaml')}>
               <FileCode2 className="size-4" strokeWidth={1.9} />
@@ -383,23 +538,42 @@ export default function Profiles() {
           </div>
         </div>
 
-        {/* runtime config entry */}
-        <button
-          type="button"
-          onClick={() => void openRuntime()}
-          className="card card-hover mt-4 flex w-full items-center gap-3 px-3 py-2.5 text-left"
-        >
-          <span className="grid size-8 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
-            <Eye className="size-4" strokeWidth={1.9} />
-          </span>
-          <span className="min-w-0 flex-1">
-            <span className="block text-sm font-medium">查看合并后运行时配置</span>
-            <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
-              含应用分流规则（PROCESS-NAME / PROCESS-PATH）、端口与 TUN 设置
+        {/* runtime config + global override entries */}
+        <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          <button
+            type="button"
+            onClick={() => void openRuntime()}
+            className="card card-hover flex w-full items-center gap-3 px-3 py-2.5 text-left"
+          >
+            <span className="grid size-8 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
+              <Eye className="size-4" strokeWidth={1.9} />
             </span>
-          </span>
-          <span className="badge badge-proxy shrink-0">含应用分流</span>
-        </button>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium">查看合并后运行时配置</span>
+              <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+                含应用分流规则（PROCESS-NAME / PROCESS-PATH）、端口与 TUN 设置
+              </span>
+            </span>
+            <span className="badge badge-proxy shrink-0">含应用分流</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void openOverride()}
+            className="card card-hover flex w-full items-center gap-3 px-3 py-2.5 text-left"
+          >
+            <span className="grid size-8 shrink-0 place-items-center rounded-md bg-secondary text-foreground">
+              <SlidersHorizontal className="size-4" strokeWidth={1.9} />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block text-sm font-medium">全局覆写配置</span>
+              <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+                Global Override YAML · 订阅更新后依然生效
+              </span>
+            </span>
+            <span className="badge bg-secondary text-muted-foreground shrink-0">持久覆写</span>
+          </button>
+        </div>
 
         {error && (
           <div className="mt-3 flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
@@ -414,7 +588,7 @@ export default function Profiles() {
             {Array.from({ length: 3 }, (_, index) => (
               <div
                 key={index}
-                className="h-[104px] animate-pulse-soft rounded-lg border border-border bg-card"
+                className="h-[132px] animate-pulse-soft rounded-lg border border-border bg-card"
               />
             ))}
           </div>
@@ -439,6 +613,10 @@ export default function Profiles() {
             {profiles.map((profile) => {
               const busy = busyId === profile.id;
               const arming = confirmId === profile.id;
+              const updating = updatingId === profile.id;
+              const traffic = trafficInfo(profile);
+              const expire = expireInfo(profile.expire);
+
               return (
                 <li
                   key={profile.id}
@@ -447,7 +625,7 @@ export default function Profiles() {
                     profile.active ? 'ring-1 ring-primary/40' : '',
                   ].join(' ')}
                 >
-                  <div className="flex items-start gap-3">
+                  <div className="flex flex-wrap items-start gap-3">
                     <span
                       className={[
                         'grid size-9 shrink-0 place-items-center rounded-md',
@@ -470,6 +648,14 @@ export default function Profiles() {
                         <span className="badge bg-secondary text-muted-foreground">
                           {profile.url ? '订阅' : '本地'}
                         </span>
+                        {profile.updateIntervalHours > 0 && (
+                          <span className="badge bg-secondary text-muted-foreground">
+                            每 {profile.updateIntervalHours}h 更新
+                          </span>
+                        )}
+                        {expire && (
+                          <span className={['badge', expire.className].join(' ')}>{expire.label}</span>
+                        )}
                       </div>
 
                       {profile.url && (
@@ -479,6 +665,43 @@ export default function Profiles() {
                         >
                           {profile.url}
                         </p>
+                      )}
+
+                      {/* 订阅流量进度条 */}
+                      {traffic && (
+                        <div className="mt-2 max-w-md">
+                          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                            <span>
+                              流量{' '}
+                              <span className="font-mono text-foreground">
+                                {formatGigabytes(traffic.used)}
+                              </span>
+                              {traffic.unlimited
+                                ? ' · 不限量'
+                                : ` / ${formatGigabytes(traffic.total)}`}
+                            </span>
+                            <span className="font-mono">
+                              {traffic.unlimited ? '—' : `${traffic.percent.toFixed(1)}%`}
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-secondary">
+                            <div
+                              className={['h-full rounded-full transition-all', traffic.barTone].join(
+                                ' ',
+                              )}
+                              style={{
+                                width: `${traffic.unlimited ? 0 : Math.max(1.5, traffic.percent)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-x-3 text-[10px] text-muted-foreground">
+                            <span>↑ {formatGigabytes(profile.upload)}</span>
+                            <span>↓ {formatGigabytes(profile.download)}</span>
+                            {!traffic.unlimited && (
+                              <span>剩余 {formatGigabytes(traffic.remaining)}</span>
+                            )}
+                          </div>
+                        </div>
                       )}
 
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
@@ -492,6 +715,18 @@ export default function Profiles() {
                           <Clock className="size-3" strokeWidth={2} />
                           {formatWhen(profile.updatedAt)}
                         </span>
+                        {profile.homeUrl && (
+                          <a
+                            href={profile.homeUrl}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            className="inline-flex items-center gap-1 text-primary underline-offset-2 hover:underline"
+                            title={profile.homeUrl}
+                          >
+                            <ExternalLink className="size-3" strokeWidth={2} />
+                            机场后台
+                          </a>
+                        )}
                       </div>
                     </div>
 
@@ -510,6 +745,22 @@ export default function Profiles() {
                         )}
                         {profile.active ? '已激活' : '激活'}
                       </button>
+                      {profile.url && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary"
+                          title="重新拉取该订阅并刷新流量信息"
+                          disabled={updating || busy || updatingAll}
+                          onClick={() => void refreshOne(profile)}
+                        >
+                          {updating ? (
+                            <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />
+                          ) : (
+                            <RefreshCw className="size-3.5" strokeWidth={2} />
+                          )}
+                          更新订阅
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="btn btn-ghost"
@@ -721,6 +972,73 @@ export default function Profiles() {
                 onChange={(event) => setEditContent(event.target.value)}
                 spellCheck={false}
               />
+            )}
+          </Modal>
+        )}
+
+        {/* ---- global override ---- */}
+        {modal === 'override' && (
+          <Modal
+            title="全局覆写配置 (Global Override YAML)"
+            subtitle="合并到每次生成的运行时配置之上 · 订阅更新后依然生效"
+            onClose={closeModal}
+            wide
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => void openOverride()}
+                  disabled={overrideLoading || overrideSaving}
+                >
+                  <RefreshCw
+                    className={overrideLoading ? 'size-4 animate-spin' : 'size-4'}
+                    strokeWidth={2}
+                  />
+                  重新读取
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={closeModal}
+                  disabled={overrideSaving}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void saveOverride()}
+                  disabled={overrideSaving || overrideLoading}
+                >
+                  {overrideSaving ? (
+                    <Loader2 className="size-4 animate-spin" strokeWidth={2.2} />
+                  ) : (
+                    <Check className="size-4" strokeWidth={2.2} />
+                  )}
+                  保存覆写
+                </button>
+              </>
+            }
+          >
+            {overrideLoading ? (
+              <div className="flex h-56 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" strokeWidth={2} /> 读取全局覆写配置…
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <p className="rounded-md bg-secondary px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                  这里写的内容不会被订阅覆盖：rules 会插在订阅规则之前，proxy-groups 与订阅同名组合并，
+                  其它 Mihomo 顶层键以后者为准。保存后在下一次应用内核配置时生效。
+                </p>
+                <textarea
+                  className="input h-[46vh] resize-y font-mono text-[11px] leading-relaxed"
+                  value={overrideYaml}
+                  onChange={(event) => setOverrideYaml(event.target.value)}
+                  placeholder={'prepend-rules:\n  - DOMAIN-SUFFIX,openai.com,PROXY\nappend-rules:\n  - GEOIP,LAN,DIRECT,no-resolve'}
+                  spellCheck={false}
+                />
+              </div>
             )}
           </Modal>
         )}

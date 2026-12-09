@@ -14,18 +14,30 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   AppProxyConfig,
   AppSettings,
+  BackupSummary,
   ClashConnection,
   ClashRule,
+  ConnectivityTargetResult,
   ConnectionsPayload,
+  CoreReleaseInfo,
   CoreStatus,
   DiscoveredApp,
+  DnsConfig,
+  IpInfoResult,
+  MemorySnapshot,
   MihomoProxiesPayload,
   ProfileItem,
   ProxyEntry,
   ProxyGroup,
   ProxyMode,
   ProxyNode,
+  ProxyProvider,
+  ProxyProvidersPayload,
+  RuleProvider,
+  RuleProvidersPayload,
   TrafficSnapshot,
+  UserRule,
+  WebDavConfig,
 } from '../types/clash';
 
 /* ------------------------------------------------------------------------- *
@@ -191,6 +203,15 @@ interface MockState {
   connections: ClashConnection[];
   traffic: MockTrafficState;
   discovered: DiscoveredApp[];
+  /* --- Verge-parity extensions --- */
+  userRules: UserRule[];
+  dnsConfig: DnsConfig;
+  webdav: WebDavConfig;
+  globalOverrideYaml: string;
+  proxyProviders: Record<string, ProxyProvider>;
+  ruleProviders: Record<string, RuleProvider>;
+  geoUpdatedAt: string;
+  lastBackupAt: string | null;
 }
 
 const NODE_DEFS: Array<{ name: string; type: string; server: string; port: number }> = [
@@ -376,6 +397,237 @@ rules:
   - MATCH,PROXY
 `;
 
+const defaultDelayTestUrl = (): string => 'https://www.gstatic.com/generate_204';
+
+/** Mirrors `DnsConfig::default()` in `src-tauri/src/models.rs`. */
+const DEFAULT_DNS_CONFIG: DnsConfig = {
+  enable: true,
+  enhancedMode: 'fake-ip',
+  fakeIpRange: '198.18.0.1/16',
+  fakeIpFilter: [
+    '*.lan',
+    '*.local',
+    '*.localdomain',
+    '*.home.arpa',
+    'localhost.ptlogin2.qq.com',
+    'time.*.com',
+    'stun.*.*',
+  ],
+  defaultNameserver: ['223.5.5.5', '119.29.29.29', '8.8.8.8'],
+  nameserver: ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'],
+  fallback: ['https://1.1.1.1/dns-query', 'https://dns.google/dns-query'],
+  respectRules: true,
+  preferH3: false,
+};
+
+const DEFAULT_GLOBAL_OVERRIDE_YAML = `# 全局扩展配置 (mock preview — 不会写入磁盘)
+# 这里的内容会合并到当前订阅生成的运行时配置之上：
+#   - rules 会插到订阅规则之前
+#   - proxy-groups 会与订阅同名组合并
+prepend-rules:
+  - DOMAIN-SUFFIX,openai.com,PROXY
+  - DOMAIN-KEYWORD,telegram,PROXY
+  - PROCESS-NAME,Telegram.exe,PROXY
+append-rules:
+  - GEOIP,LAN,DIRECT,no-resolve
+`;
+
+const DEFAULT_WEBDAV: WebDavConfig = {
+  enabled: false,
+  url: 'https://dav.example.com/remote.php/dav/files/PLACEHOLDER',
+  username: 'PLACEHOLDER-USER',
+  password: '',
+  remotePath: 'clash-app-proxy-backup.json',
+};
+
+function buildUserRules(): UserRule[] {
+  return [
+    {
+      id: 'rule-1',
+      ruleType: 'DOMAIN-SUFFIX',
+      payload: 'openai.com',
+      target: 'PROXY',
+      enabled: true,
+      comment: 'ChatGPT / API 走代理',
+    },
+    {
+      id: 'rule-2',
+      ruleType: 'DOMAIN-SUFFIX',
+      payload: 'github.com',
+      target: 'PROXY',
+      enabled: true,
+      comment: 'GitHub 直连不稳',
+    },
+    {
+      id: 'rule-3',
+      ruleType: 'PROCESS-NAME',
+      payload: 'Steam.exe',
+      target: 'DIRECT',
+      enabled: true,
+      comment: 'Steam 下载走直连',
+    },
+    {
+      id: 'rule-4',
+      ruleType: 'IP-CIDR',
+      payload: '10.0.0.0/8',
+      target: 'DIRECT',
+      enabled: false,
+      comment: '内网地址，默认关闭',
+    },
+  ];
+}
+
+/** `GET /providers/proxies` mock: one HTTP provider holding every mock node. */
+function buildProxyProviders(): Record<string, ProxyProvider> {
+  const nodes = Object.values(buildNodes()).map((node) => ({
+    ...node,
+    provider: 'mock-provider',
+  }));
+  return {
+    'mock-provider': {
+      name: 'mock-provider',
+      type: 'Proxy',
+      vehicleType: 'HTTP',
+      proxies: nodes,
+      updatedAt: '2026-12-08T02:11:30.000Z',
+      subscriptionInfo: {
+        upload: 12_789_302_477,
+        download: 196_436_148_224,
+        total: 536_870_912_000,
+        expire: 1_830_297_600,
+      },
+    },
+    'local-provider': {
+      name: 'local-provider',
+      type: 'Proxy',
+      vehicleType: 'File',
+      proxies: nodes.slice(0, 3).map((node) => ({ ...node, provider: 'local-provider' })),
+      updatedAt: '2026-11-30T07:45:00.000Z',
+    },
+  };
+}
+
+/** `GET /providers/rules` mock. */
+function buildRuleProviders(): Record<string, RuleProvider> {
+  return {
+    ads: {
+      name: 'ads',
+      type: 'Rule',
+      vehicleType: 'HTTP',
+      behavior: 'domain',
+      ruleCount: 32_187,
+      updatedAt: '2026-12-08T02:11:32.000Z',
+    },
+    'cn-site': {
+      name: 'cn-site',
+      type: 'Rule',
+      vehicleType: 'HTTP',
+      behavior: 'domain',
+      ruleCount: 4_512,
+      updatedAt: '2026-12-08T02:11:33.000Z',
+    },
+    'telegram-ip': {
+      name: 'telegram-ip',
+      type: 'Rule',
+      vehicleType: 'File',
+      behavior: 'ipcidr',
+      ruleCount: 96,
+      updatedAt: '2026-11-30T07:45:02.000Z',
+    },
+  };
+}
+
+/** Synthetic IP-geo answer for the toolbox tab. */
+function mockIpInfo(viaProxy: boolean): IpInfoResult {
+  const latencyMs = viaProxy
+    ? 180 + Math.round(Math.random() * 220)
+    : 24 + Math.round(Math.random() * 60);
+  return {
+    ip: viaProxy ? '203.0.113.42' : '198.51.100.17',
+    country: viaProxy ? 'Hong Kong' : 'China',
+    region: viaProxy ? 'Central and Western' : 'Guangdong',
+    city: viaProxy ? 'Hong Kong' : 'Shenzhen',
+    isp: viaProxy ? 'Example Transit Ltd' : 'CHINANET',
+    latencyMs,
+    viaProxy,
+  };
+}
+
+/** Connectivity matrix entries, ordered by importance. */
+const CONNECTIVITY_TARGETS: Array<{ name: string; url: string }> = [
+  { name: 'Google', url: 'https://www.gstatic.com/generate_204' },
+  { name: 'GitHub', url: 'https://api.github.com/zen' },
+  { name: 'YouTube', url: 'https://www.youtube.com/generate_204' },
+  { name: 'OpenAI', url: 'https://api.openai.com/v1/models' },
+  { name: 'Telegram', url: 'https://api.telegram.org' },
+  { name: 'Cloudflare', url: 'https://1.1.1.1/cdn-cgi/trace' },
+];
+
+function mockConnectivity(): ConnectivityTargetResult[] {
+  return CONNECTIVITY_TARGETS.map((target, index) => {
+    // Deterministic-ish: the last entry is the "unreachable" sample.
+    const ok = index !== CONNECTIVITY_TARGETS.length - 1;
+    const latencyMs = ok ? 90 + index * 47 + Math.round(Math.random() * 120) : 0;
+    return {
+      name: target.name,
+      url: target.url,
+      ok,
+      statusCode: ok ? (target.name === 'Google' || target.name === 'YouTube' ? 204 : 200) : 0,
+      latencyMs,
+      detail: ok
+        ? `${latencyMs} ms · ${target.name.toLowerCase()} 可达`
+        : '连接超时（10000 ms）· 建议切换节点',
+    };
+  });
+}
+
+function mockCoreRelease(currentVersion: string): CoreReleaseInfo {
+  // Tauri reports the bare tag; the release feed uses the v-prefixed tag.
+  const latestVersion = 'v1.19.8';
+  const normalized = currentVersion.replace(/^v/, '');
+  return {
+    currentVersion,
+    latestVersion,
+    downloadUrl: `https://github.com/MetaCubeX/mihomo/releases/download/${latestVersion}/mihomo-windows-amd64-${latestVersion}.zip`,
+    assetName: `mihomo-windows-amd64-${latestVersion}.zip`,
+    publishedAt: '2026-12-04T09:00:00.000Z',
+    hasUpdate: normalized !== latestVersion.replace(/^v/, ''),
+  };
+}
+
+function mockMemory(): MemorySnapshot {
+  const inuse = 72_000_000 + Math.round(Math.random() * 18_000_000);
+  return { inuse, oslimit: 0, goroutines: 120 + Math.round(Math.random() * 40) };
+}
+
+const MOCK_DATA_DIR = 'C:\\Users\\Public\\AppData\\Roaming\\clash-app-proxy';
+
+/** Payload shape produced by `export_backup_json` / uploaded by WebDAV. */
+interface BackupPayload {
+  version: number;
+  summary: BackupSummary;
+  settings: AppSettings;
+  appProxy: AppProxyConfig;
+  userRules: UserRule[];
+  dnsConfig: DnsConfig;
+}
+
+function buildBackup(): BackupPayload {
+  return {
+    version: 1,
+    summary: {
+      exportedAt: isoNow(),
+      profileCount: state.profiles.length,
+      appRuleCount: state.appProxy.rules.length,
+      userRuleCount: state.userRules.length,
+    },
+    settings: clone(state.settings),
+    appProxy: clone(state.appProxy),
+    userRules: clone(state.userRules),
+    dnsConfig: clone(state.dnsConfig),
+  };
+}
+
 function buildProfiles(): ProfileItem[] {
   return [
     {
@@ -387,6 +639,12 @@ function buildProfiles(): ProfileItem[] {
       nodeCount: 42,
       ruleCount: 891,
       active: true,
+      upload: 12_789_302_477,
+      download: 196_436_148_224,
+      total: 536_870_912_000,
+      expire: 1_830_297_600,
+      updateIntervalHours: 12,
+      homeUrl: 'https://example.com/user/PLACEHOLDER',
     },
     {
       id: 'profile-airport',
@@ -397,6 +655,12 @@ function buildProfiles(): ProfileItem[] {
       nodeCount: 68,
       ruleCount: 1204,
       active: false,
+      upload: 3_221_225_472,
+      download: 88_104_566_784,
+      total: 214_748_364_800,
+      expire: 1_798_761_600,
+      updateIntervalHours: 24,
+      homeUrl: 'https://example.net/dashboard',
     },
     {
       id: 'profile-local',
@@ -406,6 +670,10 @@ function buildProfiles(): ProfileItem[] {
       nodeCount: 6,
       ruleCount: 57,
       active: false,
+      upload: 0,
+      download: 0,
+      total: 0,
+      updateIntervalHours: 0,
     },
   ];
 }
@@ -526,6 +794,13 @@ function buildInitialState(): MockState {
       theme: 'system',
       language: 'zh',
       autoStartCore: true,
+      closeToTray: true,
+      silentStart: false,
+      autoLaunch: false,
+      delayTestUrl: defaultDelayTestUrl(),
+      delayTestTimeoutMs: 5000,
+      geoAutoUpdate: false,
+      geoUpdateIntervalHours: 24,
     },
     appProxy: {
       enabled: true,
@@ -592,6 +867,14 @@ function buildInitialState(): MockState {
       lastSnapshotAt: Date.now(),
     },
     discovered: buildDiscovered(),
+    userRules: buildUserRules(),
+    dnsConfig: { ...DEFAULT_DNS_CONFIG },
+    webdav: { ...DEFAULT_WEBDAV },
+    globalOverrideYaml: DEFAULT_GLOBAL_OVERRIDE_YAML,
+    proxyProviders: buildProxyProviders(),
+    ruleProviders: buildRuleProviders(),
+    geoUpdatedAt: '2026-11-20T05:30:00.000Z',
+    lastBackupAt: null,
   };
 }
 
@@ -838,6 +1121,10 @@ export function importProfileUrl(name: string, url: string): Promise<ProfileItem
       nodeCount: 24 + Math.round(Math.random() * 60),
       ruleCount: 300 + Math.round(Math.random() * 900),
       active: false,
+      upload: 0,
+      download: 0,
+      total: 0,
+      updateIntervalHours: 24,
     };
     state.profiles.push(profile);
     state.profileContents[id] = DEFAULT_PROFILE_YAML;
@@ -861,6 +1148,10 @@ export function importProfileYaml(name: string, yamlContent: string): Promise<Pr
       nodeCount: nodeMatches ? nodeMatches.length : 0,
       ruleCount: ruleMatches ? ruleMatches.length : 0,
       active: false,
+      upload: 0,
+      download: 0,
+      total: 0,
+      updateIntervalHours: 0,
     };
     state.profiles.push(profile);
     state.profileContents[id] = yamlContent;
@@ -909,6 +1200,105 @@ export function getRuntimeConfigYaml(): Promise<string> {
   return bridge('get_runtime_config_yaml', {}, async () => {
     await sleep(120);
     return mockRuntimeConfigYaml();
+  });
+}
+
+/** Refresh one subscription from its `url`; returns the rewritten index entry. */
+export function updateProfile(id: string): Promise<ProfileItem> {
+  return bridge('update_profile', { id }, async () => {
+    await sleep(880);
+    const index = state.profiles.findIndex((profile) => profile.id === id);
+    if (index === -1) throw new Error(`配置不存在: ${id}`);
+
+    const current = state.profiles[index];
+    const refreshed: ProfileItem = {
+      ...current,
+      updatedAt: isoNow(),
+      nodeCount: 30 + Math.round(Math.random() * 50),
+      ruleCount: 400 + Math.round(Math.random() * 900),
+      // A successful fetch reports fresh quota numbers in `subscription-userinfo`.
+      download: current.download + Math.round(Math.random() * 900_000_000),
+      updateIntervalHours: current.updateIntervalHours || 24,
+    };
+    state.profiles[index] = refreshed;
+    return clone(refreshed);
+  });
+}
+
+/** Refresh every subscription that has a `url`; local YAML imports are skipped. */
+export function updateAllProfiles(): Promise<ProfileItem[]> {
+  return bridge('update_all_profiles', {}, async () => {
+    await sleep(1600);
+    state.profiles = state.profiles.map((profile) =>
+      profile.url
+        ? {
+            ...profile,
+            updatedAt: isoNow(),
+            nodeCount: 30 + Math.round(Math.random() * 50),
+            ruleCount: 400 + Math.round(Math.random() * 900),
+            updateIntervalHours: profile.updateIntervalHours || 24,
+          }
+        : profile,
+    );
+    return clone(state.profiles);
+  });
+}
+
+/** The "全局扩展配置" YAML merged on top of every generated runtime config. */
+export function getGlobalOverrideYaml(): Promise<string> {
+  return bridge('get_global_override_yaml', {}, async () => {
+    await sleep(110);
+    return state.globalOverrideYaml;
+  });
+}
+
+export function saveGlobalOverrideYaml(content: string): Promise<boolean> {
+  return bridge('save_global_override_yaml', { content }, async () => {
+    await sleep(160);
+    state.globalOverrideYaml = content;
+    return true;
+  });
+}
+
+/* ------------------------------------------------------------------------- *
+ * User rules (merged over the active profile)
+ * ------------------------------------------------------------------------- */
+
+export function getUserRules(): Promise<UserRule[]> {
+  return bridge('get_user_rules', {}, async () => {
+    await sleep(MOCK_LATENCY_MS);
+    return clone(state.userRules);
+  });
+}
+
+export function saveUserRules(rules: UserRule[]): Promise<UserRule[]> {
+  return bridge('save_user_rules', { rules }, async () => {
+    await sleep(180);
+    // Give anonymous rows a stable id so the UI can key them after a reload.
+    state.userRules = rules.map((rule) => ({
+      ...rule,
+      id: rule.id?.trim() ? rule.id : nextId('rule'),
+    }));
+    return clone(state.userRules);
+  });
+}
+
+/* ------------------------------------------------------------------------- *
+ * DNS configuration
+ * ------------------------------------------------------------------------- */
+
+export function getDnsConfig(): Promise<DnsConfig> {
+  return bridge('get_dns_config', {}, async () => {
+    await sleep(MOCK_LATENCY_MS);
+    return clone(state.dnsConfig);
+  });
+}
+
+export function saveDnsConfig(config: DnsConfig): Promise<DnsConfig> {
+  return bridge('save_dns_config', { config }, async () => {
+    await sleep(220);
+    state.dnsConfig = clone(config);
+    return clone(state.dnsConfig);
   });
 }
 
@@ -993,6 +1383,273 @@ export function mihomoGetTrafficSnapshot(): Promise<TrafficSnapshot> {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Mihomo: proxy / rule providers, fake-IP cache, geo data, memory
+ * ------------------------------------------------------------------------- */
+
+export function mihomoGetProxyProviders(): Promise<ProxyProvidersPayload> {
+  return bridge('mihomo_get_proxy_providers', {}, async () => {
+    await sleep(180);
+    return { providers: clone(state.proxyProviders) };
+  });
+}
+
+/** `PUT /providers/proxies/{name}` — re-fetch the provider's subscription. */
+export function mihomoUpdateProxyProvider(name: string): Promise<boolean> {
+  return bridge('mihomo_update_proxy_provider', { name }, async () => {
+    await sleep(760);
+    const provider = state.proxyProviders[name];
+    if (!provider) return false;
+    provider.updatedAt = isoNow();
+    // A re-fetch refreshes every node's latency history.
+    provider.proxies = provider.proxies.map((node) => {
+      const delay = 30 + Math.round(Math.random() * 240);
+      return {
+        ...node,
+        delay,
+        alive: true,
+        history: [...(node.history ?? []), { time: isoNow(), delay }].slice(-20),
+      };
+    });
+    return true;
+  });
+}
+
+/** `GET /providers/proxies/{name}/healthcheck` — re-probe every member. */
+export function mihomoHealthcheckProxyProvider(name: string): Promise<boolean> {
+  return bridge('mihomo_healthcheck_proxy_provider', { name }, async () => {
+    await sleep(520);
+    const provider = state.proxyProviders[name];
+    if (!provider) return false;
+    provider.proxies = provider.proxies.map((node) => ({
+      ...node,
+      delay: 25 + Math.round(Math.random() * 260),
+      alive: Math.random() > 0.08,
+    }));
+    return true;
+  });
+}
+
+export function mihomoGetRuleProviders(): Promise<RuleProvidersPayload> {
+  return bridge('mihomo_get_rule_providers', {}, async () => {
+    await sleep(170);
+    return { providers: clone(state.ruleProviders) };
+  });
+}
+
+/** `PUT /providers/rules/{name}` — re-fetch one rule set. */
+export function mihomoUpdateRuleProvider(name: string): Promise<boolean> {
+  return bridge('mihomo_update_rule_provider', { name }, async () => {
+    await sleep(640);
+    const provider = state.ruleProviders[name];
+    if (!provider) return false;
+    provider.updatedAt = isoNow();
+    provider.ruleCount = Math.max(
+      1,
+      provider.ruleCount + Math.round((Math.random() - 0.5) * 200),
+    );
+    return true;
+  });
+}
+
+/** `POST /cache/fakeip/flush` — drop every cached fake-IP binding. */
+export function mihomoFlushFakeIp(): Promise<boolean> {
+  return bridge('mihomo_flush_fake_ip', {}, async () => {
+    await sleep(240);
+    return true;
+  });
+}
+
+/** `POST /configs/geo` — refresh `geoip.metadb` / `geosite.dat`. */
+export function mihomoUpdateGeo(): Promise<boolean> {
+  return bridge('mihomo_update_geo', {}, async () => {
+    await sleep(1400);
+    state.geoUpdatedAt = isoNow();
+    return true;
+  });
+}
+
+/** `GET /memory` — the core's Go runtime memory picture (bytes). */
+export function mihomoGetMemory(): Promise<MemorySnapshot> {
+  return bridge('mihomo_get_memory', {}, async () => {
+    await sleep(60);
+    return mockMemory();
+  });
+}
+
+/* ------------------------------------------------------------------------- *
+ * Toolbox: IP info, connectivity matrix, geo data timestamp
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Look up our egress IP + geo data.
+ * @param viaProxy true => query through the local mixed inbound (proxy egress),
+ *                 false => direct connection.
+ */
+export function checkIpInfo(viaProxy: boolean): Promise<IpInfoResult> {
+  return bridge('check_ip_info', { viaProxy }, async () => {
+    await sleep(520);
+    if (!state.coreRunning && viaProxy) {
+      return {
+        ip: '',
+        country: '',
+        region: '',
+        city: '',
+        isp: '',
+        latencyMs: 0,
+        viaProxy,
+        error: '内核未运行，无法通过代理检测出口 IP',
+      };
+    }
+    return mockIpInfo(viaProxy);
+  });
+}
+
+/** Probe the classic connectivity matrix (Google / GitHub / ... ) concurrently. */
+export function checkConnectivity(): Promise<ConnectivityTargetResult[]> {
+  return bridge('check_connectivity', {}, async () => {
+    await sleep(1800);
+    return mockConnectivity();
+  });
+}
+
+/* ------------------------------------------------------------------------- *
+ * Core manager
+ * ------------------------------------------------------------------------- */
+
+/** Compare the bundled Mihomo binary against the latest GitHub release. */
+export function checkCoreLatestRelease(): Promise<CoreReleaseInfo> {
+  return bridge('check_core_latest_release', {}, async () => {
+    await sleep(900);
+    return mockCoreRelease(mockCoreStatus().version);
+  });
+}
+
+/** Download + install the latest Mihomo core for this platform. */
+export function downloadMihomoCore(): Promise<boolean> {
+  return bridge('download_mihomo_core', {}, async () => {
+    await sleep(2400);
+    return true;
+  });
+}
+
+/**
+ * Open the app data directory (`profiles/`, `cores/`, `logs/`) in the OS file
+ * manager. Returns the resolved path so the UI can show it.
+ */
+export function openDataDir(): Promise<string> {
+  return bridge('open_data_dir', {}, async () => {
+    await sleep(200);
+    return MOCK_DATA_DIR;
+  });
+}
+
+/**
+ * Run `CheckNetIsolation LoopbackExempt` for every UWP package, so UWP apps can
+ * reach the local mixed port through TUN. Windows-only; a no-op elsewhere.
+ */
+export function runUwpLoopbackExempt(): Promise<string> {
+  return bridge('run_uwp_loopback_exempt', {}, async () => {
+    await sleep(1100);
+    return [
+      'CheckNetIsolation LoopbackExempt -a -n=Microsoft.WindowsStore_8wekyb3d8bbwe',
+      'CheckNetIsolation LoopbackExempt -a -n=Microsoft.XboxApp_8wekyb3d8bbwe',
+      'CheckNetIsolation LoopbackExempt -a -n=Microsoft.ZuneMusic_8wekyb3d8bbwe',
+      '已豁免 3 个 UWP 应用（mock preview）',
+    ].join('\n');
+  });
+}
+
+/* ------------------------------------------------------------------------- *
+ * Backup & WebDAV
+ * ------------------------------------------------------------------------- */
+
+/** Serialise settings + app rules + user rules + DNS into one JSON document. */
+export function exportBackupJson(): Promise<string> {
+  return bridge('export_backup_json', {}, async () => {
+    await sleep(320);
+    const payload = buildBackup();
+    state.lastBackupAt = payload.summary.exportedAt;
+    return JSON.stringify(payload, null, 2);
+  });
+}
+
+/**
+ * Restore a backup produced by {@link exportBackupJson}.
+ * The WebDAV password is never part of the export.
+ */
+export function importBackupJson(json: string): Promise<BackupSummary> {
+  return bridge('import_backup_json', { json }, async () => {
+    await sleep(420);
+
+    let payload: Partial<BackupPayload>;
+    try {
+      payload = JSON.parse(json) as Partial<BackupPayload>;
+    } catch {
+      throw new Error('备份文件不是合法的 JSON');
+    }
+
+    if (payload.settings) state.settings = clone(payload.settings);
+    if (payload.appProxy) state.appProxy = clone(payload.appProxy);
+    if (payload.userRules) state.userRules = clone(payload.userRules);
+    if (payload.dnsConfig) state.dnsConfig = clone(payload.dnsConfig);
+
+    return {
+      exportedAt: payload.summary?.exportedAt ?? isoNow(),
+      profileCount: state.profiles.length,
+      appRuleCount: state.appProxy.rules.length,
+      userRuleCount: state.userRules.length,
+    };
+  });
+}
+
+export function getWebDavConfig(): Promise<WebDavConfig> {
+  return bridge('get_webdav_config', {}, async () => {
+    await sleep(MOCK_LATENCY_MS);
+    return clone(state.webdav);
+  });
+}
+
+export function saveWebDavConfig(config: WebDavConfig): Promise<WebDavConfig> {
+  return bridge('save_webdav_config', { config }, async () => {
+    await sleep(200);
+    state.webdav = clone(config);
+    return clone(state.webdav);
+  });
+}
+
+/** `PUT` the backup document to the configured WebDAV collection. */
+export function webdavBackupNow(): Promise<BackupSummary> {
+  return bridge('webdav_backup_now', {}, async () => {
+    await sleep(1500);
+    if (!state.webdav.enabled || !state.webdav.url.trim()) {
+      throw new Error('WebDAV 未启用或未填写地址');
+    }
+    const summary = buildBackup().summary;
+    state.lastBackupAt = summary.exportedAt;
+    return summary;
+  });
+}
+
+/** `GET` the remote backup document and apply it. */
+export function webdavRestoreNow(): Promise<BackupSummary> {
+  return bridge('webdav_restore_now', {}, async () => {
+    await sleep(1700);
+    if (!state.webdav.enabled || !state.webdav.url.trim()) {
+      throw new Error('WebDAV 未启用或未填写地址');
+    }
+    if (!state.lastBackupAt) {
+      throw new Error('远端不存在备份文件，请先执行一次备份');
+    }
+    return {
+      exportedAt: state.lastBackupAt,
+      profileCount: state.profiles.length,
+      appRuleCount: state.appProxy.rules.length,
+      userRuleCount: state.userRules.length,
+    };
+  });
+}
+
+/* ------------------------------------------------------------------------- *
  * Grouped surface
  * ------------------------------------------------------------------------- */
 
@@ -1026,9 +1683,18 @@ export const tauriApi = {
   importProfileYaml,
   activateProfile,
   deleteProfile,
+  updateProfile,
+  updateAllProfiles,
   getProfileContent,
   saveProfileContent,
   getRuntimeConfigYaml,
+  getGlobalOverrideYaml,
+  saveGlobalOverrideYaml,
+
+  getUserRules,
+  saveUserRules,
+  getDnsConfig,
+  saveDnsConfig,
 
   mihomoGetProxies,
   mihomoSelectProxy,
@@ -1038,6 +1704,29 @@ export const tauriApi = {
   mihomoCloseConnection,
   mihomoCloseAllConnections,
   mihomoGetTrafficSnapshot,
+
+  mihomoGetProxyProviders,
+  mihomoUpdateProxyProvider,
+  mihomoHealthcheckProxyProvider,
+  mihomoGetRuleProviders,
+  mihomoUpdateRuleProvider,
+  mihomoFlushFakeIp,
+  mihomoUpdateGeo,
+  mihomoGetMemory,
+
+  checkIpInfo,
+  checkConnectivity,
+  checkCoreLatestRelease,
+  downloadMihomoCore,
+  openDataDir,
+  runUwpLoopbackExempt,
+
+  exportBackupJson,
+  importBackupJson,
+  getWebDavConfig,
+  saveWebDavConfig,
+  webdavBackupNow,
+  webdavRestoreNow,
 } as const;
 
 export default tauriApi;

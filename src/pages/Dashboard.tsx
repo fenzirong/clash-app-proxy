@@ -10,9 +10,11 @@
  *   4. Profile    — active subscription summary + runtime info.
  */
 import {
+  Activity,
   AlertTriangle,
   Boxes,
   ChevronRight,
+  Copy,
   Cpu,
   Globe,
   ListTree,
@@ -20,8 +22,10 @@ import {
   RotateCw,
   ShieldCheck,
   Square,
+  Wrench,
   Zap,
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { useT } from '../i18n';
 import { Segmented, Switch, StatusDot, formatUptime } from '../components/Layout';
 import { TrafficChart } from '../components/TrafficChart';
@@ -92,6 +96,45 @@ function hostOf(url?: string): string | null {
   }
 }
 
+/** "1.2 MB" / "812 KB" / "—" — bytes in, compact label out. */
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+/** Clipboard write with a textarea fallback for older WebViews. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* fall through to the shim */
+  }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 /* ------------------------------------------------------------------------- *
  * Page
  * ------------------------------------------------------------------------- */
@@ -104,6 +147,9 @@ export default function Dashboard() {
   const appProxyConfig = useAppStore((state) => state.appProxyConfig);
   const traffic = useAppStore((state) => state.traffic);
   const trafficHistory = useAppStore((state) => state.trafficHistory);
+  const memory = useAppStore((state) => state.memory);
+  const activeConnectionCount = useAppStore((state) => state.activeConnectionCount);
+  const showToast = useAppStore((state) => state.showToast);
   const coreBusy = useAppStore((state) => state.coreBusy);
   const switchingMode = useAppStore((state) => state.switchingMode);
   const startCore = useAppStore((state) => state.startCore);
@@ -130,6 +176,20 @@ export default function Dashboard() {
   const modeTone = appProxyConfig
     ? MODE_TONE[appProxyConfig.mode]
     : 'bg-secondary text-muted-foreground';
+
+  /** One-click shell bootstrap for the mixed port (PowerShell is the default). */
+  const handleCopyProxyCommand = async () => {
+    const port = settings?.mixedPort ?? 7890;
+    const http = `http://127.0.0.1:${port}`;
+    const ok = await copyText(
+      `$env:HTTP_PROXY="${http}"; $env:HTTPS_PROXY="${http}"; $env:ALL_PROXY="socks5://127.0.0.1:${port}"`,
+    );
+    showToast(
+      ok
+        ? { key: 'dash.copyCommandToast', vars: { shell: 'PowerShell' }, tone: 'success' }
+        : { key: 'toast.copyFailed', tone: 'error' },
+    );
+  };
 
   /* ------------------------------------------------------------- skeleton */
   if (!settings) {
@@ -308,6 +368,58 @@ export default function Dashboard() {
             </div>
           </div>
         </div>
+      </section>
+
+      {/* =========================================== telemetry + quick actions */}
+      <section className="grid grid-cols-2 gap-2 md:grid-cols-4">
+        <StatCard
+          icon={Cpu}
+          label={t('dash.memory')}
+          value={formatBytes(memory.inuse)}
+          hint={t('dash.memoryHint')}
+          tone={running ? 'text-primary' : 'text-muted-foreground'}
+        />
+        <StatCard
+          icon={Activity}
+          label={t('dash.activeConnections')}
+          value={running ? String(activeConnectionCount) : '—'}
+          hint={t('dash.activeConnectionsHint')}
+          tone={running ? 'text-success' : 'text-muted-foreground'}
+        />
+        <button
+          type="button"
+          onClick={() => void handleCopyProxyCommand()}
+          className="card card-hover flex items-center gap-2.5 px-3 py-2.5 text-left"
+        >
+          <span className="grid size-8 shrink-0 place-items-center rounded-md bg-secondary text-foreground/80">
+            <Copy className="size-4" strokeWidth={2} />
+          </span>
+          <span className="min-w-0">
+            <span className="block truncate text-[12px] font-medium leading-tight text-foreground">
+              {t('dash.copyCommand')}
+            </span>
+            <span className="block truncate font-mono text-[10px] leading-tight text-muted-foreground">
+              127.0.0.1:{settings.mixedPort}
+            </span>
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('tools')}
+          className="card card-hover flex items-center gap-2.5 px-3 py-2.5 text-left"
+        >
+          <span className="grid size-8 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
+            <Wrench className="size-4" strokeWidth={2} />
+          </span>
+          <span className="min-w-0">
+            <span className="block truncate text-[12px] font-medium leading-tight text-foreground">
+              {t('dash.toolbox')}
+            </span>
+            <span className="block truncate text-[10px] leading-tight text-muted-foreground">
+              {t('dash.toolboxHint')}
+            </span>
+          </span>
+        </button>
       </section>
 
       {/* ==================================================== traffic + apps */}
@@ -578,6 +690,34 @@ function InfoRow({ label, value, mono = false }: { label: string; value: string;
       >
         {value}
       </dd>
+    </div>
+  );
+}
+
+interface StatCardProps {
+  icon: LucideIcon;
+  label: string;
+  value: string;
+  hint: string;
+  tone: string;
+}
+
+/** Compact telemetry tile — memory / connections live here. */
+function StatCard({ icon: Icon, label, value, hint, tone }: StatCardProps) {
+  return (
+    <div className="card flex items-center gap-2.5 px-3 py-2.5">
+      <span className={`grid size-8 shrink-0 place-items-center rounded-md bg-secondary ${tone}`}>
+        <Icon className="size-4" strokeWidth={2} />
+      </span>
+      <span className="min-w-0">
+        <span className="block truncate font-mono text-[14px] font-semibold leading-tight tabular-nums text-foreground">
+          {value}
+        </span>
+        <span className="block truncate text-[10px] leading-tight text-muted-foreground">
+          {label}
+        </span>
+        <span className="sr-only">{hint}</span>
+      </span>
     </div>
   );
 }

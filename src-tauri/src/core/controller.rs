@@ -11,9 +11,17 @@
 //! | GET    | `/version`                  | readiness probe                |
 //! | PUT    | `/configs?force=true`       | hot-reload the runtime config  |
 //! | PATCH  | `/configs`                  | switch rule/global/direct      |
+//! | POST   | `/configs/geo`              | refresh geoip / geosite data   |
 //! | GET    | `/proxies`                  | proxy groups + nodes           |
 //! | PUT    | `/proxies/<group>`          | select a node in a group       |
 //! | GET    | `/proxies/<name>/delay`     | latency probe                  |
+//! | GET    | `/providers/proxies`        | proxy providers (subscriptions)|
+//! | PUT    | `/providers/proxies/<name>` | force-refresh one provider     |
+//! | GET    | `/providers/proxies/<name>/healthcheck` | re-probe one provider |
+//! | GET    | `/providers/rules`          | rule providers                 |
+//! | PUT    | `/providers/rules/<name>`   | force-refresh one rule provider|
+//! | POST   | `/cache/fakeip/flush`       | drop the fake-IP cache         |
+//! | GET    | `/memory`                   | Go runtime memory (NDJSON)     |
 //! | GET    | `/rules`                    | active rule list               |
 //! | GET    | `/connections`              | live connections + totals      |
 //! | DELETE | `/connections/<id>`         | close one connection           |
@@ -40,6 +48,10 @@ pub const DEFAULT_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 
 /// Default probe timeout in milliseconds.
 pub const DEFAULT_TEST_TIMEOUT_MS: u32 = 5000;
+
+/// Total budget for draining the first `GET /memory` sample. The endpoint is a
+/// streaming NDJSON feed that never closes on its own, so the client must stop.
+const MEMORY_READ_BUDGET: Duration = Duration::from_secs(2);
 
 /// Process-wide HTTP client.
 ///
@@ -306,7 +318,155 @@ impl ControllerClient {
         })
     }
 
+    /* ---------------------- providers & cache (Verge) ------------------ */
+
+    /// `GET /providers/proxies` — every `proxy-provider` with its members and the
+    /// `subscription-userinfo` the core cached for it.
+    pub async fn get_proxy_providers(&self) -> Result<Value, String> {
+        self.get_json("/providers/proxies", "读取代理提供者失败")
+            .await
+    }
+
+    /// `PUT /providers/proxies/<name>` — force the core to re-download one
+    /// provider instead of waiting for its `interval`.
+    pub async fn update_proxy_provider(&self, name: &str) -> Result<(), String> {
+        let path = format!("/providers/proxies/{}", encode_component(name));
+        self.put_empty(&path, "更新代理提供者失败").await
+    }
+
+    /// `GET /providers/proxies/<name>/healthcheck` — re-probe every node in the
+    /// provider immediately.
+    pub async fn healthcheck_proxy_provider(&self, name: &str) -> Result<(), String> {
+        let path = format!("/providers/proxies/{}/healthcheck", encode_component(name));
+        let response = self
+            .auth(shared_client().get(self.endpoint(&path)))
+            .send()
+            .await
+            .map_err(|err| format!("代理提供者健康检查失败: {err}"))?;
+
+        expect_success(response, "代理提供者健康检查失败").await
+    }
+
+    /// `GET /providers/rules`.
+    pub async fn get_rule_providers(&self) -> Result<Value, String> {
+        self.get_json("/providers/rules", "读取规则提供者失败").await
+    }
+
+    /// `PUT /providers/rules/<name>`.
+    pub async fn update_rule_provider(&self, name: &str) -> Result<(), String> {
+        let path = format!("/providers/rules/{}", encode_component(name));
+        self.put_empty(&path, "更新规则提供者失败").await
+    }
+
+    /// `POST /cache/fakeip/flush` — drop every cached fake IP mapping.
+    pub async fn flush_fake_ip(&self) -> Result<(), String> {
+        self.post_empty("/cache/fakeip/flush", "清理 Fake-IP 缓存失败")
+            .await
+    }
+
+    /// `POST /configs/geo` — re-download `geoip.metadb` / `geosite.dat`.
+    ///
+    /// The core expects a (possibly empty) JSON object rather than no body.
+    pub async fn update_geo(&self) -> Result<(), String> {
+        let response = self
+            .auth(
+                shared_client()
+                    .post(self.endpoint("/configs/geo"))
+                    .json(&json!({})),
+            )
+            .send()
+            .await
+            .map_err(|err| format!("更新 GEO 数据库失败: {err}"))?;
+
+        expect_success(response, "更新 GEO 数据库失败").await
+    }
+
+    /// `GET /memory` — Go runtime memory picture.
+    ///
+    /// Mihomo streams this endpoint as NDJSON (`{"inuse":…,"oslimit":…}\n` every
+    /// second) and never closes the connection, so a plain `json()` call would
+    /// hang forever. The first complete JSON line wins; anything else (timeout,
+    /// half-written line, HTTP error) degrades to a zeroed snapshot so the UI can
+    /// keep rendering instead of showing an error.
+    pub async fn get_memory(&self) -> Result<Value, String> {
+        let response = self
+            .auth(
+                shared_client()
+                    .get(self.endpoint("/memory"))
+                    // A short *response* timeout is enough: the headers arrive at
+                    // once, the body is what trickles.
+                    .timeout(MEMORY_READ_BUDGET),
+            )
+            .send()
+            .await
+            .map_err(|err| format!("读取内核内存失败: {err}"))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            // Drain so the pooled connection stays reusable.
+            let _ = response.text().await;
+            log::debug!("内核 /memory 返回 HTTP {status}，使用空快照");
+            return Ok(memory_fallback());
+        }
+
+        let mut response = response;
+        let mut buffer: Vec<u8> = Vec::new();
+        let deadline = Instant::now() + MEMORY_READ_BUDGET;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+
+            match tokio::time::timeout(remaining, response.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    buffer.extend_from_slice(&chunk);
+                    if let Some(sample) = first_json_object(&buffer) {
+                        return Ok(sample);
+                    }
+                }
+                // Stream closed cleanly: parse whatever we already have.
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
+                    log::debug!("读取内核 /memory 流失败: {err}");
+                    break;
+                }
+                // Budget exhausted — expected, the stream never ends by itself.
+                Err(_) => break,
+            }
+        }
+
+        match first_json_object(&buffer) {
+            Some(sample) => Ok(sample),
+            None => {
+                log::debug!("内核 /memory 未返回可用样本，使用空快照");
+                Ok(memory_fallback())
+            }
+        }
+    }
+
     /* ------------------------------ helpers ---------------------------- */
+
+    async fn put_empty(&self, path: &str, context: &str) -> Result<(), String> {
+        let response = self
+            .auth(shared_client().put(self.endpoint(path)))
+            .send()
+            .await
+            .map_err(|err| format!("{context}: {err}"))?;
+
+        expect_success(response, context).await
+    }
+
+    async fn post_empty(&self, path: &str, context: &str) -> Result<(), String> {
+        let response = self
+            .auth(shared_client().post(self.endpoint(path)))
+            .send()
+            .await
+            .map_err(|err| format!("{context}: {err}"))?;
+
+        expect_success(response, context).await
+    }
 
     async fn get_json(&self, path: &str, context: &str) -> Result<Value, String> {
         let response = self
@@ -346,6 +506,30 @@ async fn expect_success(response: reqwest::Response, context: &str) -> Result<()
     } else {
         Err(format!("{context}: HTTP {status} — {body}"))
     }
+}
+
+/// Zeroed `/memory` snapshot, matching `MemorySnapshot::default()` on the wire.
+fn memory_fallback() -> Value {
+    json!({ "inuse": 0, "oslimit": 0 })
+}
+
+/// First complete JSON object in a (possibly still-growing) NDJSON buffer.
+///
+/// Only lines that parse as a JSON object count: the streaming endpoint emits
+/// one object per tick, and a half-received line must be skipped rather than
+/// turned into a parse error.
+fn first_json_object(buffer: &[u8]) -> Option<Value> {
+    let text = String::from_utf8_lossy(buffer);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            continue;
+        }
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            return Some(Value::Object(map));
+        }
+    }
+    None
 }
 
 /// Percent-encode one path segment (proxy group names are user data: CJK,
@@ -417,5 +601,31 @@ mod tests {
     fn default_probe_constants_are_sane() {
         assert!(DEFAULT_TEST_URL.starts_with("https://"));
         assert!(DEFAULT_TEST_TIMEOUT_MS >= 1000);
+    }
+
+    #[test]
+    fn first_json_object_reads_the_first_complete_line() {
+        assert_eq!(
+            first_json_object(b"{\"inuse\":1024,\"oslimit\":0}\n{\"inuse\":2048,\"oslimit\":0}\n"),
+            Some(json!({ "inuse": 1024, "oslimit": 0 })),
+            "the first sample wins; later ticks are ignored"
+        );
+        assert_eq!(
+            first_json_object(b"{\"inuse\":12"),
+            None,
+            "a half-received line must not be parsed"
+        );
+        assert_eq!(
+            first_json_object(b"not json\n{\"inuse\":7,\"oslimit\":9}"),
+            Some(json!({ "inuse": 7, "oslimit": 9 }))
+        );
+        assert_eq!(first_json_object(b""), None);
+    }
+
+    #[test]
+    fn memory_fallback_is_a_safe_zero_snapshot() {
+        assert_eq!(memory_fallback(), json!({ "inuse": 0, "oslimit": 0 }));
+        // Serialises exactly like `MemorySnapshot::default()`.
+        assert_eq!(memory_fallback().to_string(), "{\"inuse\":0,\"oslimit\":0}");
     }
 }

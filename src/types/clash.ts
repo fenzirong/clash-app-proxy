@@ -113,6 +113,20 @@ export interface ProfileItem {
   ruleCount: number;
   /** True for the currently active profile. */
   active: boolean;
+
+  /* --- Subscription quota, parsed from `subscription-userinfo` --- */
+  /** Bytes uploaded through this subscription since it was issued. */
+  upload: number;
+  /** Bytes downloaded through this subscription since it was issued. */
+  download: number;
+  /** Quota in bytes; `0` means unlimited / unknown. */
+  total: number;
+  /** Unix epoch **seconds** when the subscription expires; absent = never. */
+  expire?: number;
+  /** Auto-update cadence in hours; `0` disables scheduled updates. */
+  updateIntervalHours: number;
+  /** Provider dashboard / home page URL, when the subscription advertises one. */
+  homeUrl?: string;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -136,6 +150,198 @@ export interface AppSettings {
   language: AppLanguage;
   /** Launch the Mihomo core when the GUI starts. */
   autoStartCore: boolean;
+
+  /* --- Window / lifecycle --- */
+  /** Closing the main window hides it to the tray instead of quitting. */
+  closeToTray: boolean;
+  /** Start hidden in the tray without showing the main window. */
+  silentStart: boolean;
+  /** Register the app for login autostart. */
+  autoLaunch: boolean;
+
+  /* --- Delay test --- */
+  /** Probe URL used by group / node delay tests. */
+  delayTestUrl: string;
+  /** Per-probe timeout in milliseconds. */
+  delayTestTimeoutMs: number;
+
+  /* --- GeoIP / GeoSite data --- */
+  /** Refresh `geoip.metadb` / `geosite.dat` automatically. */
+  geoAutoUpdate: boolean;
+  /** Geo data refresh cadence in hours; `0` disables it. */
+  geoUpdateIntervalHours: number;
+}
+
+/* ------------------------------------------------------------------------- *
+ * User rules (overrides merged on top of the active profile)
+ * ------------------------------------------------------------------------- */
+
+/** One hand-written rule from the global override editor. */
+export interface UserRule {
+  /** Stable id, e.g. "rule-1a2b". */
+  id: string;
+  /** `DOMAIN` | `DOMAIN-SUFFIX` | `IP-CIDR` | `GEOIP` | `PROCESS-NAME` | `MATCH` | ... */
+  ruleType: string;
+  /** Match value, e.g. "google.com"; empty for `MATCH`. */
+  payload: string;
+  /** Target group or built-in (PROXY / DIRECT / REJECT). */
+  target: string;
+  enabled: boolean;
+  /** Free-form note shown in the editor UI. */
+  comment?: string;
+}
+
+/* ------------------------------------------------------------------------- *
+ * DNS configuration
+ * ------------------------------------------------------------------------- */
+
+/** Mihomo `dns:` block; defaults follow Clash Verge Rev. */
+export interface DnsConfig {
+  /** Master switch for the core's internal DNS server. */
+  enable: boolean;
+  /** `fake-ip` | `redir-host`. */
+  enhancedMode: string;
+  /** CIDR pool handed out for fake-IP answers. */
+  fakeIpRange: string;
+  /** Domains that must resolve to real IPs even in fake-IP mode. */
+  fakeIpFilter: string[];
+  /** Nameservers used for plain A/AAAA lookups. */
+  defaultNameserver: string[];
+  /** Resolvers for proxied / non-CN domain lookups. */
+  nameserver: string[];
+  /** Resolvers used when `nameserver` answers are polluted. */
+  fallback: string[];
+  /** Route DNS lookups through the rule engine. */
+  respectRules: boolean;
+  /** Prefer HTTP/3 (QUIC) for DoH resolvers. */
+  preferH3: boolean;
+}
+
+/* ------------------------------------------------------------------------- *
+ * WebDAV backup
+ * ------------------------------------------------------------------------- */
+
+export interface WebDavConfig {
+  enabled: boolean;
+  /** Base collection URL, e.g. "https://dav.example.com/remote.php/dav/files/me". */
+  url: string;
+  username: string;
+  /** Sent as HTTP Basic Auth; stays local, never logged. */
+  password: string;
+  /** File name inside `url`; defaults to "clash-app-proxy-backup.json". */
+  remotePath: string;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Toolbox: IP info / connectivity / core manager / backup summary
+ * ------------------------------------------------------------------------- */
+
+/** Result of an outbound IP lookup, either direct or through the proxy. */
+export interface IpInfoResult {
+  ip: string;
+  country: string;
+  region: string;
+  city: string;
+  isp: string;
+  /** Round-trip of the lookup request itself, in milliseconds. */
+  latencyMs: number;
+  /** true => the request went through the mixed inbound port. */
+  viaProxy: boolean;
+  /** Populated instead of the geo fields when the lookup failed. */
+  error?: string;
+}
+
+/** One entry of the connectivity test matrix. */
+export interface ConnectivityTargetResult {
+  name: string;
+  url: string;
+  ok: boolean;
+  /** HTTP status; 0 when the request never completed. */
+  statusCode: number;
+  latencyMs: number;
+  /** Human readable outcome ("204 No Content", "timeout", "dns error", ...). */
+  detail: string;
+}
+
+/** Latest published Mihomo release vs. the bundled binary. */
+export interface CoreReleaseInfo {
+  currentVersion: string;
+  latestVersion: string;
+  /** Direct download URL of the platform asset. */
+  downloadUrl: string;
+  /** Asset file name, e.g. "mihomo-windows-amd64.exe". */
+  assetName: string;
+  /** ISO-8601 UTC release timestamp. */
+  publishedAt: string;
+  hasUpdate: boolean;
+}
+
+/** Header of a local backup export, so the UI can confirm what it captured. */
+export interface BackupSummary {
+  /** ISO-8601 UTC export timestamp. */
+  exportedAt: string;
+  profileCount: number;
+  appRuleCount: number;
+  userRuleCount: number;
+}
+
+/* ------------------------------------------------------------------------- *
+ * Mihomo providers & memory
+ * ------------------------------------------------------------------------- */
+
+/** A `proxy-provider` block as reported by `GET /providers/proxies`. */
+export interface ProxyProvider {
+  name: string;
+  /** Always "Proxy" for proxy providers. */
+  type: string;
+  /** `HTTP` | `File` | `Inline`. */
+  vehicleType: string;
+  /** Members currently loaded from the provider. */
+  proxies: ProxyNode[];
+  /** ISO-8601 UTC timestamp of the last successful fetch. */
+  updatedAt: string;
+  /** Subscription usage mirror, when the provider carries `subscription-userinfo`. */
+  subscriptionInfo?: {
+    upload: number;
+    download: number;
+    total: number;
+    /** Unix epoch seconds; 0 = never expires. */
+    expire: number;
+  };
+}
+
+/** Shape of `GET /providers/proxies`. */
+export interface ProxyProvidersPayload {
+  providers: Record<string, ProxyProvider>;
+}
+
+/** A `rule-provider` block as reported by `GET /providers/rules`. */
+export interface RuleProvider {
+  name: string;
+  /** Always "Rule" for rule providers. */
+  type: string;
+  /** `HTTP` | `File` | `Inline`. */
+  vehicleType: string;
+  /** `domain` | `ipcidr` | `classical`. */
+  behavior: string;
+  ruleCount: number;
+  /** ISO-8601 UTC timestamp of the last successful fetch. */
+  updatedAt: string;
+}
+
+/** Shape of `GET /providers/rules`. */
+export interface RuleProvidersPayload {
+  providers: Record<string, RuleProvider>;
+}
+
+/** Shape of `GET /memory` — the core's Go runtime memory picture. */
+export interface MemorySnapshot {
+  /** Bytes currently in use by the core. */
+  inuse: number;
+  /** OS limit in bytes; 0 when unlimited. */
+  oslimit: number;
+  /** Goroutine count, when the controller reports it. */
+  goroutines?: number;
 }
 
 export interface CoreStatus {

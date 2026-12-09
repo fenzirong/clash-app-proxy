@@ -11,14 +11,23 @@
 //!   owns `AppState`, the single piece of shared mutable state.
 //! * `apps`     — host application discovery (Windows registry + processes,
 //!   Linux `.desktop` + processes, Android packages).
-//! * `commands` — the 29 `#[tauri::command]` wrappers registered below; this is
+//! * `commands` — the 57 `#[tauri::command]` wrappers registered below; this is
 //!   the entire IPC surface the React app may call.
+//! * `tray`     — desktop tray icon + menu. Compiled only on desktop: both the
+//!   module declaration and every call site carry the same `cfg` predicate as
+//!   the `tray-icon` feature in `Cargo.toml`, so mobile builds never resolve a
+//!   tray symbol.
 //! * `models`   — serde structs shared with `src/types/clash.ts`.
 
 pub mod apps;
 pub mod commands;
 pub mod core;
 pub mod models;
+
+/// Desktop-only: the system tray. Guarded with the exact predicate the
+/// `tray-icon` feature uses in `Cargo.toml`, so Android/iOS never see it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod tray;
 
 /// Build and run the Tauri application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -28,6 +37,44 @@ pub fn run() {
         // Single shared state: the core engine holds the settings, the profile
         // store, the child process handle and the controller client.
         .manage(core::AppState::new())
+        .setup(|app| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                use tauri::Manager;
+
+                // A tray that cannot be created is a startup failure: without it
+                // `close_to_tray` would leave a running process with no way back.
+                tray::setup_tray(app)?;
+
+                // `silent_start` means "boot into the tray". Settings sit behind an
+                // async accessor, so the hide happens in a task once the window
+                // exists instead of blocking the setup hook.
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let settings = handle.state::<core::AppState>().get_settings().await;
+                    if settings.silent_start {
+                        if let Some(window) = handle.get_webview_window("main") {
+                            if let Err(err) = window.hide() {
+                                log::warn!("静默启动隐藏主窗口失败: {err}");
+                            }
+                        }
+                    }
+                });
+            }
+
+            // `app` is unused when the desktop block above is compiled out.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = &app;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            handle_window_event(window, event);
+
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = (window, event);
+        })
         .invoke_handler(tauri::generate_handler![
             // ---- core & settings ----------------------------------------
             commands::core_cmds::get_core_status,
@@ -53,6 +100,10 @@ pub fn run() {
             commands::profile_cmds::get_profile_content,
             commands::profile_cmds::save_profile_content,
             commands::profile_cmds::get_runtime_config_yaml,
+            commands::profile_cmds::update_profile,
+            commands::profile_cmds::update_all_profiles,
+            commands::profile_cmds::get_global_override_yaml,
+            commands::profile_cmds::save_global_override_yaml,
             // ---- mihomo controller (proxied to avoid WebView CORS) ------
             commands::mihomo_cmds::mihomo_get_proxies,
             commands::mihomo_cmds::mihomo_select_proxy,
@@ -62,7 +113,66 @@ pub fn run() {
             commands::mihomo_cmds::mihomo_close_connection,
             commands::mihomo_cmds::mihomo_close_all_connections,
             commands::mihomo_cmds::mihomo_get_traffic_snapshot,
+            commands::mihomo_cmds::mihomo_get_proxy_providers,
+            commands::mihomo_cmds::mihomo_update_proxy_provider,
+            commands::mihomo_cmds::mihomo_healthcheck_proxy_provider,
+            commands::mihomo_cmds::mihomo_get_rule_providers,
+            commands::mihomo_cmds::mihomo_update_rule_provider,
+            commands::mihomo_cmds::mihomo_flush_fake_ip,
+            commands::mihomo_cmds::mihomo_update_geo,
+            commands::mihomo_cmds::mihomo_get_memory,
+            // ---- toolbox: rules, DNS, diagnostics, core manager, backup --
+            commands::tools_cmds::get_user_rules,
+            commands::tools_cmds::save_user_rules,
+            commands::tools_cmds::get_dns_config,
+            commands::tools_cmds::save_dns_config,
+            commands::tools_cmds::check_ip_info,
+            commands::tools_cmds::check_connectivity,
+            commands::tools_cmds::check_core_latest_release,
+            commands::tools_cmds::download_mihomo_core,
+            commands::tools_cmds::open_data_dir,
+            commands::tools_cmds::run_uwp_loopback_exempt,
+            commands::tools_cmds::export_backup_json,
+            commands::tools_cmds::import_backup_json,
+            commands::tools_cmds::get_webdav_config,
+            commands::tools_cmds::save_webdav_config,
+            commands::tools_cmds::webdav_backup_now,
+            commands::tools_cmds::webdav_restore_now,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/* ------------------------------------------------------------------------- *
+ * Window lifecycle
+ * ------------------------------------------------------------------------- */
+
+/// Closing the main window hides it to the tray when `close_to_tray` is on; the
+/// app keeps proxying in the background and the tray icon is the way back.
+///
+/// `close_to_tray` is read from `AppState` on the spot rather than cached: the
+/// flag is user-editable in Settings, and reading it here means a toggle takes
+/// effect on the very next close. `block_on` is safe because the future only
+/// clones a mutex value — no I/O, no callback into the event loop.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    use tauri::Manager;
+
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        let handle = window.app_handle().clone();
+        let close_to_tray = tauri::async_runtime::block_on(async move {
+            handle
+                .state::<core::AppState>()
+                .get_settings()
+                .await
+                .close_to_tray
+        });
+
+        if close_to_tray {
+            api.prevent_close();
+            if let Err(err) = window.hide() {
+                log::warn!("最小化到托盘失败: {err}");
+            }
+        }
+    }
 }

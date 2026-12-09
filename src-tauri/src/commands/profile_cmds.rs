@@ -15,6 +15,13 @@
 //! | `delete_profile({ id })`                         | `id`                   |
 //! | `get_profile_content({ id })`                    | `id`                   |
 //! | `save_profile_content({ id, content })`          | `id`, `content`        |
+//! | `update_profile({ id })`                         | `id`                   |
+//! | `update_all_profiles({})`                        | —                      |
+//! | `save_global_override_yaml({ content })`         | `content`              |
+//!
+//! `get_global_override_yaml` is the one read that cannot fail in the core — an
+//! absent override file is an empty string — so it returns the YAML directly
+//! instead of a `Result`.
 
 use tauri::State;
 
@@ -84,4 +91,51 @@ pub async fn save_profile_content(
 #[tauri::command]
 pub async fn get_runtime_config_yaml(state: State<'_, AppState>) -> Result<String, String> {
     state.get_runtime_config_yaml().await
+}
+
+/* ------------------------------------------------------------------------- *
+ * Subscription refresh
+ * ------------------------------------------------------------------------- */
+
+/// Re-download one profile from its subscription `url` and return the rewritten
+/// index entry (new `updatedAt`, node / rule counts and quota numbers).
+///
+/// A local YAML import has no `url`; the core reports that as an error string,
+/// which the UI renders on the affected row only.
+#[tauri::command]
+pub async fn update_profile(state: State<'_, AppState>, id: String) -> Result<ProfileItem, String> {
+    state.update_profile(id).await
+}
+
+/// Refresh every subscription that has a `url` and return the full profile list.
+///
+/// Local YAML imports are skipped rather than failed, so a mixed list still
+/// refreshes the remote profiles.
+#[tauri::command]
+pub async fn update_all_profiles(state: State<'_, AppState>) -> Result<Vec<ProfileItem>, String> {
+    state.update_all_profiles().await
+}
+
+/* ------------------------------------------------------------------------- *
+ * Global override ("全局扩展配置")
+ * ------------------------------------------------------------------------- */
+
+/// The YAML fragment merged on top of *every* generated runtime config, so
+/// subscription updates never drop the user's hand-written tweaks.
+///
+/// Returns `""` when the user never wrote one.
+#[tauri::command]
+pub async fn get_global_override_yaml(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.get_global_override_yaml().await)
+}
+
+/// Persist the global override fragment and rebuild the runtime config.
+///
+/// Returns whether the write landed.
+#[tauri::command]
+pub async fn save_global_override_yaml(
+    state: State<'_, AppState>,
+    content: String,
+) -> Result<bool, String> {
+    state.save_global_override_yaml(content).await
 }

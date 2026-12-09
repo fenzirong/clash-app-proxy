@@ -20,6 +20,15 @@
 //! | `mihomo_select_proxy({ group, name })`               | `group`, `name`             |
 //! | `mihomo_test_delay({ name, url, timeoutMs })`        | `name`, `url`, `timeout_ms` |
 //! | `mihomo_close_connection({ id })`                    | `id`                        |
+//! | `mihomo_update_proxy_provider({ name })`             | `name`                      |
+//! | `mihomo_healthcheck_proxy_provider({ name })`        | `name`                      |
+//! | `mihomo_update_rule_provider({ name })`              | `name`                      |
+//!
+//! The provider / memory reads serialize with `serde_json::to_value` on
+//! purpose: the controller payload goes straight to the WebView, exactly like
+//! `mihomo_get_proxies`. Going through `to_value` keeps the wire shape identical
+//! for a typed `models::*Payload` and for a raw `Value`, so this layer never
+//! pins the core to one representation.
 
 use tauri::State;
 
@@ -92,4 +101,75 @@ pub async fn mihomo_get_traffic_snapshot(
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     state.mihomo_get_traffic_snapshot().await
+}
+
+/* ------------------------------------------------------------------------- *
+ * Providers, fake-IP cache, geo data, memory
+ * ------------------------------------------------------------------------- */
+
+/// `GET /providers/proxies` — every `proxy-provider` with its loaded members.
+///
+/// Forwarded verbatim as `{ providers: { [name]: ProxyProvider } }`.
+#[tauri::command]
+pub async fn mihomo_get_proxy_providers(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let payload = state.mihomo_get_proxy_providers().await?;
+    serde_json::to_value(payload).map_err(|err| format!("序列化代理提供者失败: {err}"))
+}
+
+/// `PUT /providers/proxies/{name}` — re-fetch the provider's subscription.
+#[tauri::command]
+pub async fn mihomo_update_proxy_provider(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<bool, String> {
+    state.mihomo_update_proxy_provider(name).await
+}
+
+/// `GET /providers/proxies/{name}/healthcheck` — re-probe every member.
+#[tauri::command]
+pub async fn mihomo_healthcheck_proxy_provider(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<bool, String> {
+    state.mihomo_healthcheck_proxy_provider(name).await
+}
+
+/// `GET /providers/rules` — every `rule-provider` with its behavior + rule count.
+#[tauri::command]
+pub async fn mihomo_get_rule_providers(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let payload = state.mihomo_get_rule_providers().await?;
+    serde_json::to_value(payload).map_err(|err| format!("序列化规则提供者失败: {err}"))
+}
+
+/// `PUT /providers/rules/{name}` — re-fetch one rule set.
+#[tauri::command]
+pub async fn mihomo_update_rule_provider(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<bool, String> {
+    state.mihomo_update_rule_provider(name).await
+}
+
+/// `POST /cache/fakeip/flush` — drop every cached fake-IP binding.
+#[tauri::command]
+pub async fn mihomo_flush_fake_ip(state: State<'_, AppState>) -> Result<bool, String> {
+    state.mihomo_flush_fake_ip().await
+}
+
+/// `POST /configs/geo` — refresh `geoip.metadb` / `geosite.dat`.
+#[tauri::command]
+pub async fn mihomo_update_geo(state: State<'_, AppState>) -> Result<bool, String> {
+    state.mihomo_update_geo().await
+}
+
+/// `GET /memory` — the core's Go runtime memory picture: `{ inuse, oslimit }`
+/// plus `goroutines` when the controller reports it.
+#[tauri::command]
+pub async fn mihomo_get_memory(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let payload = state.mihomo_get_memory().await?;
+    serde_json::to_value(payload).map_err(|err| format!("序列化内存快照失败: {err}"))
 }

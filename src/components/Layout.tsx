@@ -34,6 +34,7 @@ import {
   Settings as SettingsIcon,
   ShieldCheck,
   Sun,
+  Wrench,
   X,
   XCircle,
 } from 'lucide-react';
@@ -61,12 +62,13 @@ const NAV_ITEMS: NavDef[] = [
   { tab: 'rules', icon: ListTree, labelKey: 'nav.rules' },
   { tab: 'connections', icon: Activity, labelKey: 'nav.connections' },
   { tab: 'logs', icon: ScrollText, labelKey: 'nav.logs' },
+  { tab: 'tools', icon: Wrench, labelKey: 'nav.tools' },
   { tab: 'settings', icon: SettingsIcon, labelKey: 'nav.settings' },
 ];
 
 /** Bottom bar slots on mobile — the five destinations that matter most. */
 const MOBILE_PRIMARY: TabKey[] = ['dashboard', 'appProxy', 'proxies', 'profiles'];
-const MOBILE_OVERFLOW: TabKey[] = ['rules', 'connections', 'logs', 'settings'];
+const MOBILE_OVERFLOW: TabKey[] = ['rules', 'connections', 'logs', 'tools', 'settings'];
 
 const PROXY_MODES: Array<{ value: ProxyMode; labelKey: string }> = [
   { value: 'rule', labelKey: 'mode.ruleShort' },

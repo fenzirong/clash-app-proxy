@@ -180,7 +180,7 @@ pub struct DiscoveredApp {
  * Profiles
  * ------------------------------------------------------------------------- */
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileItem {
     pub id: String,
@@ -195,11 +195,37 @@ pub struct ProfileItem {
     pub node_count: u32,
     pub rule_count: u32,
     pub active: bool,
+
+    /* --- Subscription quota (`subscription-userinfo`) — Verge/Nyanpasu parity --- */
+    /// Bytes uploaded through this subscription since it was issued.
+    #[serde(default)]
+    pub upload: u64,
+    /// Bytes downloaded through this subscription since it was issued.
+    #[serde(default)]
+    pub download: u64,
+    /// Quota in bytes; `0` means unlimited / unknown.
+    #[serde(default)]
+    pub total: u64,
+    /// Unix epoch **seconds** when the subscription expires; `None` = never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expire: Option<u64>,
+    /// Auto-update cadence in hours; `0` disables scheduled updates.
+    #[serde(default)]
+    pub update_interval_hours: u32,
+    /// Provider dashboard / home page URL, when the subscription advertises one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_url: Option<String>,
 }
 
 /* ------------------------------------------------------------------------- *
  * Settings & core status
  * ------------------------------------------------------------------------- */
+
+/// `#[serde(default = "default_true")]` target — used for flags that must stay
+/// on when an older settings file (without the field) is loaded.
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,6 +246,33 @@ pub struct AppSettings {
     pub language: AppLanguage,
     /// Launch the Mihomo core together with the GUI.
     pub auto_start_core: bool,
+
+    /* --- Window / lifecycle (Verge parity) --- */
+    /// Closing the main window hides it to the tray instead of quitting.
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// Start hidden in the tray without showing the main window.
+    #[serde(default)]
+    pub silent_start: bool,
+    /// Register the app for login autostart.
+    #[serde(default)]
+    pub auto_launch: bool,
+
+    /* --- Delay test --- */
+    /// Probe URL used by group / node delay tests.
+    #[serde(default = "default_delay_test_url")]
+    pub delay_test_url: String,
+    /// Per-probe timeout in milliseconds.
+    #[serde(default = "default_delay_test_timeout_ms")]
+    pub delay_test_timeout_ms: u32,
+
+    /* --- GeoIP / GeoSite data --- */
+    /// Refresh `geoip.metadb` / `geosite.dat` automatically.
+    #[serde(default)]
+    pub geo_auto_update: bool,
+    /// Geo data refresh cadence in hours; `0` disables it.
+    #[serde(default = "default_geo_update_interval_hours")]
+    pub geo_update_interval_hours: u32,
 }
 
 impl Default for AppSettings {
@@ -238,8 +291,30 @@ impl Default for AppSettings {
             theme: ThemeMode::System,
             language: AppLanguage::Zh,
             auto_start_core: true,
+            close_to_tray: true,
+            silent_start: false,
+            auto_launch: false,
+            delay_test_url: default_delay_test_url(),
+            delay_test_timeout_ms: 5000,
+            geo_auto_update: false,
+            geo_update_interval_hours: 24,
         }
     }
+}
+
+/// Clash Verge Rev's default probe URL (204 endpoint, cheapest possible reply).
+fn default_delay_test_url() -> String {
+    "https://www.gstatic.com/generate_204".to_string()
+}
+
+/// 5 s per probe — long enough for a slow node, short enough to keep the grid snappy.
+fn default_delay_test_timeout_ms() -> u32 {
+    5000
+}
+
+/// Refresh geo data once a day, matching the reference clients.
+fn default_geo_update_interval_hours() -> u32 {
+    24
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -491,6 +566,261 @@ pub struct LogEntry {
 }
 
 /* ------------------------------------------------------------------------- *
+ * User rules (overrides merged on top of the active profile)
+ * ------------------------------------------------------------------------- */
+
+/// One hand-written rule from the "全局扩展规则" editor. Kept separate from the
+/// profile so subscription updates never clobber user intent.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UserRule {
+    /// Stable id, e.g. `rule-1a2b`.
+    pub id: String,
+    /// Clash rule type: `DOMAIN`, `DOMAIN-SUFFIX`, `DOMAIN-KEYWORD`, `IP-CIDR`,
+    /// `GEOIP`, `PROCESS-NAME`, `RULE-SET`, `MATCH`, ...
+    pub rule_type: String,
+    /// The match value (`google.com`, `10.0.0.0/8`, ...); empty for `MATCH`.
+    pub payload: String,
+    /// Target group or built-in (`PROXY` / `DIRECT` / `REJECT`).
+    pub target: String,
+    pub enabled: bool,
+    /// Free-form note shown in the editor UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+/* ------------------------------------------------------------------------- *
+ * DNS configuration
+ * ------------------------------------------------------------------------- */
+
+/// Mihomo `dns:` block, modelled field-for-field so the settings page can be a
+/// pure form over this struct. Defaults follow Clash Verge Rev.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DnsConfig {
+    /// Master switch for the core's internal DNS server.
+    pub enable: bool,
+    /// `fake-ip` | `redir-host`.
+    pub enhanced_mode: String,
+    /// CIDR pool handed out for fake-IP answers.
+    pub fake_ip_range: String,
+    /// Domains that must resolve to real IPs even in fake-IP mode.
+    pub fake_ip_filter: Vec<String>,
+    /// Nameservers used for plain A/AAAA lookups.
+    pub default_nameserver: Vec<String>,
+    /// Resolvers for proxied / non-CN domain lookups.
+    pub nameserver: Vec<String>,
+    /// Resolvers used when `nameserver` answers are polluted.
+    pub fallback: Vec<String>,
+    /// Route DNS lookups through the rule engine (so rules can pick a resolver).
+    pub respect_rules: bool,
+    /// Prefer HTTP/3 (QUIC) for DoH resolvers.
+    pub prefer_h3: bool,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enable: true,
+            enhanced_mode: "fake-ip".to_string(),
+            fake_ip_range: "198.18.0.1/16".to_string(),
+            fake_ip_filter: vec![
+                "*.lan".to_string(),
+                "*.local".to_string(),
+                "*.localdomain".to_string(),
+                "*.home.arpa".to_string(),
+                "localhost.ptlogin2.qq.com".to_string(),
+                "time.*.com".to_string(),
+                "stun.*.*".to_string(),
+            ],
+            default_nameserver: vec![
+                "223.5.5.5".to_string(),
+                "119.29.29.29".to_string(),
+                "8.8.8.8".to_string(),
+            ],
+            nameserver: vec![
+                "https://doh.pub/dns-query".to_string(),
+                "https://dns.alidns.com/dns-query".to_string(),
+            ],
+            fallback: vec![
+                "https://1.1.1.1/dns-query".to_string(),
+                "https://dns.google/dns-query".to_string(),
+            ],
+            respect_rules: true,
+            prefer_h3: false,
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- *
+ * WebDAV backup
+ * ------------------------------------------------------------------------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WebDavConfig {
+    pub enabled: bool,
+    /// Base collection URL, e.g. `https://dav.example.com/remote.php/dav/files/me`.
+    pub url: String,
+    pub username: String,
+    /// Sent as HTTP Basic Auth; stays local, never logged.
+    pub password: String,
+    /// File name inside `url`.
+    pub remote_path: String,
+}
+
+impl Default for WebDavConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            remote_path: "clash-app-proxy-backup.json".to_string(),
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Toolbox: IP info / connectivity / core manager / backup summary
+ * ------------------------------------------------------------------------- */
+
+/// Result of an outbound IP lookup, either direct or through the proxy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct IpInfoResult {
+    pub ip: String,
+    pub country: String,
+    pub region: String,
+    pub city: String,
+    pub isp: String,
+    /// Round-trip of the lookup request itself, in milliseconds.
+    pub latency_ms: u32,
+    /// true => the request went through the mixed inbound port.
+    pub via_proxy: bool,
+    /// Populated instead of the geo fields when the lookup failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One entry of the connectivity test matrix (Google / GitHub / ...).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConnectivityTargetResult {
+    pub name: String,
+    pub url: String,
+    pub ok: bool,
+    /// HTTP status; `0` when the request never completed.
+    pub status_code: u16,
+    pub latency_ms: u32,
+    /// Human readable outcome (`204 No Content`, `timeout`, `dns error`, ...).
+    pub detail: String,
+}
+
+/// Latest published Mihomo release vs. the bundled binary.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CoreReleaseInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    /// Browser-download URL of the platform asset.
+    pub download_url: String,
+    /// Asset file name, e.g. `mihomo-windows-amd64.exe`.
+    pub asset_name: String,
+    /// ISO-8601 UTC release timestamp.
+    pub published_at: String,
+    pub has_update: bool,
+}
+
+/// Header of a local backup export, so the UI can confirm what it captured.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackupSummary {
+    /// ISO-8601 UTC export timestamp.
+    pub exported_at: String,
+    pub profile_count: usize,
+    pub app_rule_count: usize,
+    pub user_rule_count: usize,
+}
+
+/* ------------------------------------------------------------------------- *
+ * Mihomo providers & memory
+ * ------------------------------------------------------------------------- */
+
+/// `subscription-userinfo` attached to an HTTP proxy provider.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxyProviderSubscriptionInfo {
+    pub upload: u64,
+    pub download: u64,
+    pub total: u64,
+    /// Unix epoch seconds; `0` = never expires.
+    pub expire: u64,
+}
+
+/// One `proxy-provider` as reported by `GET /providers/proxies`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxyProvider {
+    pub name: String,
+    /// Always `Proxy` for proxy providers.
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    /// `HTTP` | `File` | `Inline`.
+    pub vehicle_type: String,
+    /// Members currently loaded from the provider.
+    pub proxies: Vec<ProxyNode>,
+    /// ISO-8601 UTC timestamp of the last successful fetch.
+    pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subscription_info: Option<ProxyProviderSubscriptionInfo>,
+}
+
+/// Shape of `GET /providers/proxies`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxyProvidersPayload {
+    pub providers: HashMap<String, ProxyProvider>,
+}
+
+/// One `rule-provider` as reported by `GET /providers/rules`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RuleProvider {
+    pub name: String,
+    /// Always `Rule` for rule providers.
+    #[serde(rename = "type")]
+    pub provider_type: String,
+    /// `HTTP` | `File` | `Inline`.
+    pub vehicle_type: String,
+    /// `domain` | `ipcidr` | `classical`.
+    pub behavior: String,
+    pub rule_count: u64,
+    /// ISO-8601 UTC timestamp of the last successful fetch.
+    pub updated_at: String,
+}
+
+/// Shape of `GET /providers/rules`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RuleProvidersPayload {
+    pub providers: HashMap<String, RuleProvider>,
+}
+
+/// Shape of `GET /memory` — the core's Go runtime memory picture, in bytes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemorySnapshot {
+    /// Bytes currently in use by the core.
+    pub inuse: u64,
+    /// OS limit in bytes; `0` when unlimited.
+    pub oslimit: u64,
+    /// Goroutine count, when the controller reports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goroutines: Option<u64>,
+}
+
+/* ------------------------------------------------------------------------- *
  * Sanity tests — guard the camelCase wire contract
  * ------------------------------------------------------------------------- */
 
@@ -532,5 +862,162 @@ mod tests {
         };
         let json = serde_json::to_string(&meta).expect("serialize metadata");
         assert!(json.contains("\"sourceIP\""), "unexpected casing: {json}");
+    }
+
+    /* --- backward compatibility of the Verge-parity extension --- */
+
+    #[test]
+    fn legacy_settings_json_keeps_new_defaults() {
+        // A settings file written before the window/tray/delay/geo fields existed.
+        let legacy = r#"{
+            "mixedPort": 7891,
+            "controllerPort": 9091,
+            "controllerSecret": "",
+            "allowLan": false,
+            "ipv6": false,
+            "proxyMode": "rule",
+            "systemProxy": true,
+            "tunEnabled": false,
+            "tunStack": "mixed",
+            "logLevel": "info",
+            "theme": "system",
+            "language": "zh",
+            "autoStartCore": true
+        }"#;
+        let settings: AppSettings = serde_json::from_str(legacy).expect("legacy settings");
+        assert_eq!(settings.mixed_port, 7891);
+        assert!(settings.system_proxy);
+        assert!(settings.close_to_tray, "closeToTray must default to true");
+        assert!(!settings.silent_start);
+        assert!(!settings.auto_launch);
+        assert_eq!(settings.delay_test_url, "https://www.gstatic.com/generate_204");
+        assert_eq!(settings.delay_test_timeout_ms, 5000);
+        assert!(!settings.geo_auto_update);
+        assert_eq!(settings.geo_update_interval_hours, 24);
+    }
+
+    #[test]
+    fn settings_extension_is_camel_case() {
+        let json = serde_json::to_string(&AppSettings::default()).expect("serialize settings");
+        for key in [
+            "\"closeToTray\":true",
+            "\"silentStart\":false",
+            "\"autoLaunch\":false",
+            "\"delayTestUrl\":\"https://www.gstatic.com/generate_204\"",
+            "\"delayTestTimeoutMs\":5000",
+            "\"geoAutoUpdate\":false",
+            "\"geoUpdateIntervalHours\":24",
+        ] {
+            assert!(json.contains(key), "missing {key} in {json}");
+        }
+    }
+
+    #[test]
+    fn legacy_profile_json_keeps_quota_defaults() {
+        let legacy = r#"{
+            "id": "profile-default",
+            "name": "默认订阅",
+            "filePath": "/tmp/profiles/profile-default.yaml",
+            "updatedAt": "2026-12-08T14:05:40.000Z",
+            "nodeCount": 42,
+            "ruleCount": 891,
+            "active": true
+        }"#;
+        let item: ProfileItem = serde_json::from_str(legacy).expect("legacy profile");
+        assert_eq!(item.node_count, 42);
+        assert_eq!(item.upload, 0);
+        assert_eq!(item.download, 0);
+        assert_eq!(item.total, 0);
+        assert_eq!(item.expire, None);
+        assert_eq!(item.update_interval_hours, 0);
+        assert_eq!(item.home_url, None);
+    }
+
+    #[test]
+    fn dns_config_matches_verge_defaults() {
+        let dns = DnsConfig::default();
+        assert!(dns.enable);
+        assert_eq!(dns.enhanced_mode, "fake-ip");
+        assert_eq!(dns.fake_ip_range, "198.18.0.1/16");
+        assert!(dns.respect_rules);
+        assert!(!dns.prefer_h3);
+        assert!(!dns.default_nameserver.is_empty());
+        assert!(dns
+            .nameserver
+            .iter()
+            .any(|ns| ns.starts_with("https://doh")));
+
+        let json = serde_json::to_string(&dns).expect("serialize dns");
+        assert!(json.contains("\"enhancedMode\":\"fake-ip\""));
+        assert!(json.contains("\"fakeIpRange\""));
+    }
+
+    #[test]
+    fn webdav_config_defaults_to_verge_file_name() {
+        let config = WebDavConfig::default();
+        assert!(!config.enabled);
+        assert_eq!(config.remote_path, "clash-app-proxy-backup.json");
+        let json = serde_json::to_string(&config).expect("serialize webdav");
+        assert!(json.contains("\"remotePath\":\"clash-app-proxy-backup.json\""));
+    }
+
+    #[test]
+    fn new_structs_deserialize_from_empty_object() {
+        // Container-level `#[serde(default)]` keeps future fields optional.
+        let rule: UserRule = serde_json::from_str("{}").expect("user rule");
+        assert!(rule.id.is_empty() && !rule.enabled);
+        let info: IpInfoResult = serde_json::from_str("{}").expect("ip info");
+        assert!(!info.via_proxy);
+        let target: ConnectivityTargetResult = serde_json::from_str("{}").expect("target");
+        assert_eq!(target.status_code, 0);
+        let release: CoreReleaseInfo = serde_json::from_str("{}").expect("release");
+        assert!(!release.has_update);
+        let backup: BackupSummary = serde_json::from_str("{}").expect("backup");
+        assert_eq!(backup.profile_count, 0);
+    }
+
+    #[test]
+    fn provider_payloads_serialize_camel_case() {
+        let provider = ProxyProvider {
+            name: "mock-provider".to_string(),
+            provider_type: "Proxy".to_string(),
+            vehicle_type: "HTTP".to_string(),
+            updated_at: "2026-12-08T02:11:30.000Z".to_string(),
+            subscription_info: Some(ProxyProviderSubscriptionInfo {
+                upload: 1024,
+                download: 2048,
+                total: 4096,
+                expire: 1_830_297_600,
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&provider).expect("serialize provider");
+        assert!(json.contains("\"vehicleType\":\"HTTP\""), "got {json}");
+        assert!(json.contains("\"updatedAt\":\"2026-12-08T02:11:30.000Z\""));
+        assert!(json.contains("\"subscriptionInfo\""));
+        assert!(json.contains("\"type\":\"Proxy\""));
+
+        let rule_provider = RuleProvider {
+            name: "ads".to_string(),
+            provider_type: "Rule".to_string(),
+            vehicle_type: "HTTP".to_string(),
+            behavior: "domain".to_string(),
+            rule_count: 32_187,
+            updated_at: "2026-12-08T02:11:32.000Z".to_string(),
+        };
+        let json = serde_json::to_string(&rule_provider).expect("serialize rule provider");
+        assert!(json.contains("\"ruleCount\":32187"), "got {json}");
+        assert!(json.contains("\"behavior\":\"domain\""));
+    }
+
+    #[test]
+    fn memory_snapshot_defaults_to_zero() {
+        let memory = MemorySnapshot::default();
+        assert_eq!(memory.inuse, 0);
+        assert_eq!(memory.oslimit, 0);
+        assert_eq!(memory.goroutines, None);
+        let json = serde_json::to_string(&memory).expect("serialize memory");
+        // `goroutines` is skipped while unknown, so the UI never renders "null".
+        assert_eq!(json, "{\"inuse\":0,\"oslimit\":0}");
     }
 }

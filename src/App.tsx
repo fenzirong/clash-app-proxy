@@ -21,6 +21,7 @@ import Profiles from './pages/Profiles';
 import Proxies from './pages/Proxies';
 import Rules from './pages/Rules';
 import Settings from './pages/Settings';
+import Tools from './pages/Tools';
 import { useAppStore } from './stores/useAppStore';
 import type { TabKey } from './stores/useAppStore';
 import type { AppLanguage, ThemeMode } from './types/clash';
@@ -69,6 +70,8 @@ function renderTab(tab: TabKey) {
       return <Connections />;
     case 'logs':
       return <Logs />;
+    case 'tools':
+      return <Tools />;
     case 'settings':
       return <Settings />;
   }

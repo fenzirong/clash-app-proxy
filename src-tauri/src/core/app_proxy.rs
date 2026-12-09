@@ -29,13 +29,27 @@
 //!   stripped from the incoming `rules:` before the fresh block is prepended, so
 //!   merging generated output into itself converges instead of stacking a second
 //!   copy of every `PROCESS-NAME` rule.
+//!
+//! Full-parity layering
+//! --------------------
+//! [`merge_runtime_config`] is the historical three-argument entry point and stays
+//! compatible (it forwards defaults). [`merge_runtime_config_full`] adds the three
+//! Verge-parity layers, applied **in this order**:
+//!
+//! 1. `override_yaml` — the user's "全局覆写" document. Its top-level keys are
+//!    deep-merged into the base profile *before* anything else, so the app's own
+//!    settings (ports, mode, TUN, DNS, rules) always win over a stale override.
+//! 2. `dns` — the structured DNS form, written as a full `dns:` mapping.
+//! 3. `user_rules` — hand-written rules, injected directly below the per-app
+//!    block and above the profile's own rules.
 
 use std::collections::HashSet;
 
 use serde_yaml::{Mapping, Value};
 
 use crate::models::{
-    AppProxyConfig, AppProxyMode, AppRuleAction, AppSettings, LogLevel, ProxyMode, TunStack,
+    AppProxyConfig, AppProxyMode, AppRuleAction, AppSettings, DnsConfig, LogLevel, ProxyMode,
+    TunStack, UserRule,
 };
 
 /* ------------------------------------------------------------------------- *
@@ -144,6 +158,56 @@ pub fn compute_injected_rules(config: &AppProxyConfig) -> Vec<String> {
 }
 
 /* ------------------------------------------------------------------------- *
+ * User rules ("全局扩展规则")
+ * ------------------------------------------------------------------------- */
+
+/// Render the enabled [`UserRule`]s as Clash rule lines.
+///
+/// Format is `<rule_type>,<payload>,<target>`; a `MATCH` rule carries no payload
+/// and is rendered as `MATCH,<target>`. Disabled entries, blank rule types and
+/// non-`MATCH` rules without a payload are skipped (Mihomo would reject them),
+/// and byte-identical duplicates collapse into the first occurrence so a rule
+/// can never be injected twice.
+pub fn compute_user_rules(rules: &[UserRule]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+
+        let rule_type = rule.rule_type.trim();
+        if rule_type.is_empty() {
+            continue;
+        }
+
+        let payload = rule.payload.trim();
+        let target = rule.target.trim();
+        if target.is_empty() {
+            continue;
+        }
+
+        let is_match = rule_type.eq_ignore_ascii_case("MATCH");
+        let line = if payload.is_empty() {
+            if !is_match {
+                // Every non-terminal rule type needs a payload to match on.
+                continue;
+            }
+            format!("{rule_type},{target}")
+        } else {
+            format!("{rule_type},{payload},{target}")
+        };
+
+        if seen.insert(line.clone()) {
+            out.push(line);
+        }
+    }
+
+    out
+}
+
+/* ------------------------------------------------------------------------- *
  * Runtime config merge
  * ------------------------------------------------------------------------- */
 
@@ -163,12 +227,52 @@ pub fn compute_injected_rules(config: &AppProxyConfig) -> Vec<String> {
 /// When `app_proxy.enabled`, the per-app rules are prepended to `rules:`.
 ///
 /// The function is idempotent: `merge(merge(x))` equals `merge(x)`.
+///
+/// This is the historical entry point; it forwards to
+/// [`merge_runtime_config_full`] with empty user rules, the default DNS block and
+/// no override document.
 pub fn merge_runtime_config(
     base_yaml: &str,
     settings: &AppSettings,
     app_proxy: &AppProxyConfig,
 ) -> Result<String, String> {
+    merge_runtime_config_full(
+        base_yaml,
+        settings,
+        app_proxy,
+        &[],
+        &DnsConfig::default(),
+        "",
+    )
+}
+
+/// Full-parity merge: profile + settings + per-app rules + user rules + DNS +
+/// global override document.
+///
+/// Layer order (later layers win):
+///
+/// 1. `base_yaml` — the active profile, untouched sections preserved verbatim.
+/// 2. `override_yaml` — deep-merged top-level keys (a broken or non-mapping
+///    override is ignored with a warning: an optional file must never be able to
+///    stop the core from starting).
+/// 3. enforced settings keys + the `tun:` block.
+/// 4. `dns:` block, derived from the structured [`DnsConfig`].
+/// 5. `rules:` — per-app block, then user rules, then the profile's own rules.
+///
+/// Idempotent for every layer: the DNS block is rewritten (never duplicated), and
+/// rule lines that are already present from a previous merge are stripped before
+/// the fresh blocks are prepended.
+pub fn merge_runtime_config_full(
+    base_yaml: &str,
+    settings: &AppSettings,
+    app_proxy: &AppProxyConfig,
+    user_rules: &[UserRule],
+    dns: &DnsConfig,
+    override_yaml: &str,
+) -> Result<String, String> {
     let mut doc = parse_document(base_yaml)?;
+
+    apply_override_document(&mut doc, override_yaml);
 
     set_key(
         &mut doc,
@@ -204,7 +308,8 @@ pub fn merge_runtime_config(
     );
 
     apply_tun_block(&mut doc, settings, app_proxy);
-    apply_rules(&mut doc, app_proxy)?;
+    apply_dns_block(&mut doc, dns);
+    apply_rules(&mut doc, app_proxy, user_rules)?;
 
     serde_yaml::to_string(&Value::Mapping(doc))
         .map_err(|err| format!("序列化运行时配置失败: {err}"))
@@ -226,6 +331,120 @@ fn parse_document(base_yaml: &str) -> Result<Mapping, String> {
         )),
         Err(err) => Err(format!("解析基础配置失败: {err}")),
     }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Global override document ("全局覆写")
+ * ------------------------------------------------------------------------- */
+
+/// Deep-merge the user's override document into the profile document.
+///
+/// Contract:
+///  * an empty / whitespace-only document is a no-op;
+///  * a non-mapping document (list, scalar) is ignored with a warning — the merge
+///    must stay usable so a stale override can never block a core start;
+///  * mapping values merge recursively (override wins on every leaf), everything
+///    else replaces the base value.
+fn apply_override_document(map: &mut Mapping, override_yaml: &str) {
+    let trimmed = override_yaml.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+
+    let parsed = match serde_yaml::from_str::<Value>(trimmed) {
+        Ok(value) => value,
+        Err(err) => {
+            log::warn!("全局覆写不是合法 YAML，已忽略: {err}");
+            return;
+        }
+    };
+
+    match parsed {
+        Value::Null => {}
+        Value::Mapping(over) => deep_merge_mapping(map, &over),
+        other => log::warn!(
+            "全局覆写的根节点必须是映射(map)，实际是 {}，已忽略",
+            yaml_kind(&other)
+        ),
+    }
+}
+
+/// Recursive mapping merge: `over` wins, nested mappings merge key by key.
+fn deep_merge_mapping(base: &mut Mapping, over: &Mapping) {
+    for (key, value) in over.iter() {
+        let Some(name) = key.as_str() else {
+            // Non-string keys cannot be looked up by name: replace verbatim.
+            base.insert(key.clone(), value.clone());
+            continue;
+        };
+
+        // Clone the base branch out first: `find` borrows `base`, and the branch
+        // is mutated below.
+        let existing = find(base, name).and_then(|value| value.as_mapping().cloned());
+
+        match (existing, value) {
+            (Some(mut branch), Value::Mapping(incoming)) => {
+                deep_merge_mapping(&mut branch, incoming);
+                set_key(base, name, Value::Mapping(branch));
+            }
+            _ => {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- *
+ * DNS block
+ * ------------------------------------------------------------------------- */
+
+/// Write the `dns:` block from the structured [`DnsConfig`].
+///
+/// Unknown keys already present in the profile's own `dns:` block (for example
+/// `nameserver-policy` or `fake-ip-filter-mode`) survive untouched, and the keys
+/// this function owns are always rewritten to the same value, which keeps the
+/// merge idempotent. When `enable` is false the block is only neutered (if the
+/// profile had one) instead of being deleted, mirroring the `tun:` behaviour.
+fn apply_dns_block(map: &mut Mapping, dns: &DnsConfig) {
+    let has_block = find(map, "dns").is_some();
+    let mut block = find(map, "dns")
+        .and_then(|value| value.as_mapping())
+        .cloned()
+        .unwrap_or_default();
+
+    if !dns.enable {
+        if has_block {
+            set_key(&mut block, "enable", Value::from(false));
+            set_key(map, "dns", Value::Mapping(block));
+        }
+        return;
+    }
+
+    set_key(&mut block, "enable", Value::from(true));
+
+    let enhanced_mode = dns.enhanced_mode.trim();
+    if enhanced_mode.is_empty() {
+        remove_key(&mut block, "enhanced-mode");
+    } else {
+        set_key(&mut block, "enhanced-mode", Value::from(enhanced_mode));
+    }
+
+    let fake_ip_range = dns.fake_ip_range.trim();
+    if fake_ip_range.is_empty() {
+        remove_key(&mut block, "fake-ip-range");
+    } else {
+        set_key(&mut block, "fake-ip-range", Value::from(fake_ip_range));
+    }
+
+    set_seq_if_any(&mut block, "fake-ip-filter", &dns.fake_ip_filter);
+    set_seq_if_any(&mut block, "default-nameserver", &dns.default_nameserver);
+    set_seq_if_any(&mut block, "nameserver", &dns.nameserver);
+    set_seq_if_any(&mut block, "fallback", &dns.fallback);
+
+    set_key(&mut block, "respect-rules", Value::from(dns.respect_rules));
+    set_key(&mut block, "prefer-h3", Value::from(dns.prefer_h3));
+
+    set_key(map, "dns", Value::Mapping(block));
 }
 
 /// Patch the `tun:` block.
@@ -314,17 +533,23 @@ fn collect_processes(app_proxy: &AppProxyConfig, skip_direct: bool) -> Vec<Strin
     out
 }
 
-/// Prepend the injected per-app rules and normalise the `rules:` list.
+/// Prepend the injected per-app rules, then the user rules, and normalise the
+/// `rules:` list.
 ///
 /// Idempotency contract: given `base` = output of a previous merge with the same
-/// settings/config, this function yields the same list again. It achieves that by
-/// dropping every incoming rule line that is byte-identical to a line the current
-/// config would inject, then prepending exactly one fresh copy of the block.
+/// settings/config/rules, this function yields the same list again. It achieves
+/// that by dropping every incoming rule line that is byte-identical to a line the
+/// current config would inject or would add from the user-rule editor, then
+/// prepending exactly one fresh copy of each block.
 ///
 /// The dropped line and the prepended line are the same rule with the same
 /// target, and the prepended copy sits above it in evaluation order — so the
 /// routing decision for that process is unchanged. Only the duplicate vanishes.
-fn apply_rules(map: &mut Mapping, app_proxy: &AppProxyConfig) -> Result<(), String> {
+fn apply_rules(
+    map: &mut Mapping,
+    app_proxy: &AppProxyConfig,
+    user_rules: &[UserRule],
+) -> Result<(), String> {
     let had_rules = find(map, "rules").is_some();
 
     let mut profile_rules: Vec<String> = match find(map, "rules") {
@@ -332,6 +557,9 @@ fn apply_rules(map: &mut Mapping, app_proxy: &AppProxyConfig) -> Result<(), Stri
         Some(Value::Null) | None => Vec::new(),
         Some(other) => return Err(format!("rules 字段必须是列表，实际是 {}", yaml_kind(other))),
     };
+
+    let user_block = compute_user_rules(user_rules);
+    let user_block_has_match = user_block.iter().any(|line| is_terminal_match(line));
 
     let mut rules: Vec<String> = Vec::new();
 
@@ -353,6 +581,22 @@ fn apply_rules(map: &mut Mapping, app_proxy: &AppProxyConfig) -> Result<(), Stri
         }
 
         rules.extend(injected);
+    }
+
+    if !user_block.is_empty() {
+        // A user MATCH rule shadows whatever the profile ends with, so the
+        // profile's own terminal MATCH is dropped as a dead rule.
+        if user_block_has_match {
+            profile_rules.retain(|line| !is_terminal_match(line));
+        }
+
+        // Same fold as the per-app block: the user block is authoritative and is
+        // re-prepended on every merge, so a copy left over from the previous run
+        // (or a hand-written duplicate in the profile) must not survive below it.
+        let user_set: HashSet<&str> = user_block.iter().map(String::as_str).collect();
+        profile_rules.retain(|line| !user_set.contains(line.as_str()));
+
+        rules.extend(user_block);
     }
 
     rules.extend(profile_rules);
@@ -433,6 +677,23 @@ fn remove_key(map: &mut Mapping, key: &str) {
 
 fn seq_of(items: &[String]) -> Value {
     Value::Sequence(items.iter().map(|item| Value::from(item.clone())).collect())
+}
+
+/// Write a string list, trimming entries and dropping blanks. An effectively
+/// empty list removes the key instead of emitting `key: []`, so the generated
+/// file never overrides a profile value with nothing.
+fn set_seq_if_any(map: &mut Mapping, key: &str, items: &[String]) {
+    let cleaned: Vec<String> = items
+        .iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+
+    if cleaned.is_empty() {
+        remove_key(map, key);
+    } else {
+        set_key(map, key, seq_of(&cleaned));
+    }
 }
 
 fn yaml_kind(value: &Value) -> &'static str {
@@ -1195,6 +1456,418 @@ rules:
             rules.first().map(String::as_str),
             Some("PROCESS-NAME,chrome.exe,PROXY"),
             "the surviving copy must sit in the prepended block (top priority)"
+        );
+    }
+
+    /* ===================================================================== *
+     * Full-parity layers: user rules / DNS / global override
+     * ===================================================================== */
+
+    /// DNS block that is switched off, i.e. "leave the profile alone".
+    fn dns_off() -> DnsConfig {
+        DnsConfig {
+            enable: false,
+            ..DnsConfig::default()
+        }
+    }
+
+    fn user_rule(id: &str, rule_type: &str, payload: &str, target: &str) -> UserRule {
+        UserRule {
+            id: id.to_string(),
+            rule_type: rule_type.to_string(),
+            payload: payload.to_string(),
+            target: target.to_string(),
+            enabled: true,
+            comment: None,
+        }
+    }
+
+    fn merge_full(
+        base: &str,
+        cfg: &AppProxyConfig,
+        user_rules: &[UserRule],
+        dns: &DnsConfig,
+        override_yaml: &str,
+    ) -> String {
+        merge_runtime_config_full(
+            base,
+            &AppSettings::default(),
+            cfg,
+            user_rules,
+            dns,
+            override_yaml,
+        )
+        .expect("full merge must succeed")
+    }
+
+    /* --------------------------- user rules --------------------------- */
+
+    #[test]
+    fn compute_user_rules_formats_and_skips_invalid_entries() {
+        let mut disabled = user_rule("r-off", "DOMAIN", "off.example", "DIRECT");
+        disabled.enabled = false;
+
+        let rules = vec![
+            user_rule("r1", " DOMAIN-SUFFIX ", " example.com ", " PROXY "),
+            user_rule("r2", "MATCH", "", "GLOBAL"),
+            disabled,
+            user_rule("r3", "", "blank-type.example", "PROXY"),
+            user_rule("r4", "DOMAIN", "no-target.example", "  "),
+            user_rule("r5", "DOMAIN", "", "DIRECT"),
+            // Duplicate of r1: must collapse.
+            user_rule("r6", "DOMAIN-SUFFIX", "example.com", "PROXY"),
+        ];
+
+        assert_eq!(
+            compute_user_rules(&rules),
+            vec![
+                "DOMAIN-SUFFIX,example.com,PROXY".to_string(),
+                "MATCH,GLOBAL".to_string(),
+            ],
+            "trimmed, deduplicated, MATCH without payload, invalid entries dropped"
+        );
+    }
+
+    #[test]
+    fn user_rules_sit_between_the_app_block_and_the_profile_rules() {
+        let merged = merge_full(
+            BASE_YAML,
+            &config(AppProxyMode::Override, true),
+            &[
+                user_rule("r1", "DOMAIN-SUFFIX", "example.com", "DIRECT"),
+                user_rule("r2", "MATCH", "", "GLOBAL"),
+            ],
+            &dns_off(),
+            "",
+        );
+        let rules = seq_at(&parse(&merged), "rules");
+
+        assert_eq!(
+            rules,
+            vec![
+                // 1. per-app block
+                "PROCESS-NAME,chrome.exe,PROXY".to_string(),
+                "PROCESS-NAME,steam.exe,DIRECT".to_string(),
+                "PROCESS-NAME,qbittorrent.exe,REJECT".to_string(),
+                "PROCESS-NAME,Telegram.exe,AUTO".to_string(),
+                // 2. user rules
+                "DOMAIN-SUFFIX,example.com,DIRECT".to_string(),
+                "MATCH,GLOBAL".to_string(),
+                // 3. profile rules, with the now-dead terminal MATCH dropped
+                "DOMAIN-SUFFIX,google.com,PROXY".to_string(),
+                "GEOIP,CN,DIRECT".to_string(),
+            ],
+            "order must be per-app -> user -> profile"
+        );
+    }
+
+    #[test]
+    fn user_rules_survive_without_app_proxy() {
+        let merged = merge_full(
+            BASE_YAML,
+            &config(AppProxyMode::Override, false),
+            &[user_rule("r1", "DOMAIN", "", "REJECT")],
+            &dns_off(),
+            "",
+        );
+        let rules = seq_at(&parse(&merged), "rules");
+
+        assert_eq!(
+            rules,
+            vec![
+                "DOMAIN-SUFFIX,google.com,PROXY".to_string(),
+                "GEOIP,CN,DIRECT".to_string(),
+                "MATCH,PROXY".to_string(),
+            ],
+            "a non-MATCH rule without a payload must not be injected"
+        );
+
+        let merged = merge_full(
+            BASE_YAML,
+            &config(AppProxyMode::Override, false),
+            &[user_rule("r1", "DOMAIN", "ads.example", "REJECT")],
+            &dns_off(),
+            "",
+        );
+        let rules = seq_at(&parse(&merged), "rules");
+        assert_eq!(rules[0], "DOMAIN,ads.example,REJECT");
+        assert_eq!(
+            rules.last().map(String::as_str),
+            Some("MATCH,PROXY"),
+            "a non-MATCH user rule keeps the profile fallback"
+        );
+    }
+
+    #[test]
+    fn user_rule_block_is_idempotent() {
+        let cfg = config(AppProxyMode::Override, true);
+        let rules = vec![
+            user_rule("r1", "DOMAIN-SUFFIX", "example.com", "DIRECT"),
+            user_rule("r2", "IP-CIDR", "10.0.0.0/8", "DIRECT"),
+        ];
+
+        let first = merge_full(BASE_YAML, &cfg, &rules, &dns_off(), "");
+        let second = merge_full(&first, &cfg, &rules, &dns_off(), "");
+        assert_eq!(first, second, "re-merging must not stack user rules");
+
+        let lines = seq_at(&parse(&second), "rules");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| *line == "DOMAIN-SUFFIX,example.com,DIRECT")
+                .count(),
+            1,
+            "duplicate user rule after re-merge: {lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|line| *line == WHITELIST_TERMINAL_RULE).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn hand_written_duplicate_of_a_user_rule_is_folded_into_the_block() {
+        let base = format!("{BASE_YAML}  - DOMAIN-SUFFIX,example.com,DIRECT\n");
+        let merged = merge_full(
+            &base,
+            &config(AppProxyMode::Override, false),
+            &[user_rule("r1", "DOMAIN-SUFFIX", "example.com", "DIRECT")],
+            &dns_off(),
+            "",
+        );
+        let rules = seq_at(&parse(&merged), "rules");
+
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|line| *line == "DOMAIN-SUFFIX,example.com,DIRECT")
+                .count(),
+            1
+        );
+        assert_eq!(rules[0], "DOMAIN-SUFFIX,example.com,DIRECT");
+    }
+
+    /* ------------------------------- DNS ------------------------------ */
+
+    #[test]
+    fn dns_block_is_written_from_the_structured_config() {
+        let dns = DnsConfig::default();
+        let merged = merge_full(
+            BASE_YAML,
+            &config(AppProxyMode::Override, false),
+            &[],
+            &dns,
+            "",
+        );
+        let doc = parse(&merged);
+        let block = match find(&doc, "dns").and_then(|value| value.as_mapping()) {
+            Some(map) => map.clone(),
+            None => panic!("dns block missing"),
+        };
+
+        assert_eq!(bool_at(&block, "enable"), Some(true));
+        assert_eq!(text_at(&block, "enhanced-mode").as_deref(), Some("fake-ip"));
+        assert_eq!(
+            text_at(&block, "fake-ip-range").as_deref(),
+            Some("198.18.0.1/16")
+        );
+        assert_eq!(bool_at(&block, "respect-rules"), Some(true));
+        assert_eq!(bool_at(&block, "prefer-h3"), Some(false));
+        assert_eq!(seq_at(&block, "default-nameserver"), dns.default_nameserver);
+        assert_eq!(seq_at(&block, "nameserver"), dns.nameserver);
+        assert_eq!(seq_at(&block, "fallback"), dns.fallback);
+        assert_eq!(seq_at(&block, "fake-ip-filter"), dns.fake_ip_filter);
+    }
+
+    #[test]
+    fn dns_block_keeps_unknown_profile_keys_and_is_idempotent() {
+        let base = "dns:\n  enable: false\n  nameserver-policy:\n    example.com: 1.1.1.1\n";
+        let dns = DnsConfig {
+            enable: true,
+            prefer_h3: true,
+            ..DnsConfig::default()
+        };
+
+        let first = merge_full(base, &config(AppProxyMode::Override, false), &[], &dns, "");
+        let block = match find(&parse(&first), "dns").and_then(|v| v.as_mapping()) {
+            Some(map) => map.clone(),
+            None => panic!("dns block missing"),
+        };
+        assert_eq!(bool_at(&block, "enable"), Some(true));
+        assert_eq!(bool_at(&block, "prefer-h3"), Some(true));
+        assert!(
+            find(&block, "nameserver-policy").is_some(),
+            "profile-specific dns keys must survive"
+        );
+
+        let second = merge_full(&first, &config(AppProxyMode::Override, false), &[], &dns, "");
+        assert_eq!(first, second, "the dns block must never be duplicated");
+    }
+
+    #[test]
+    fn disabled_dns_only_neuters_an_existing_block() {
+        // No dns block in the profile: nothing is added.
+        let merged = merge_full(
+            BASE_YAML,
+            &config(AppProxyMode::Override, false),
+            &[],
+            &dns_off(),
+            "",
+        );
+        assert!(
+            find(&parse(&merged), "dns").is_none(),
+            "a disabled dns config must not invent a block"
+        );
+
+        // Existing block: only `enable` is forced off.
+        let base = "dns:\n  enable: true\n  enhanced-mode: redir-host\n";
+        let merged = merge_full(base, &config(AppProxyMode::Override, false), &[], &dns_off(), "");
+        let block = find(&parse(&merged), "dns")
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .expect("dns block");
+        assert_eq!(bool_at(&block, "enable"), Some(false));
+        assert_eq!(text_at(&block, "enhanced-mode").as_deref(), Some("redir-host"));
+    }
+
+    #[test]
+    fn empty_dns_lists_are_omitted_instead_of_cleared() {
+        let dns = DnsConfig {
+            enable: true,
+            nameserver: vec!["  ".to_string()],
+            fallback: Vec::new(),
+            ..DnsConfig::default()
+        };
+        let block = find(
+            &parse(&merge_full(
+                BASE_YAML,
+                &config(AppProxyMode::Override, false),
+                &[],
+                &dns,
+                "",
+            )),
+            "dns",
+        )
+        .and_then(|v| v.as_mapping())
+        .cloned()
+        .expect("dns block");
+
+        assert!(find(&block, "nameserver").is_none());
+        assert!(find(&block, "fallback").is_none());
+        assert_eq!(bool_at(&block, "enable"), Some(true));
+    }
+
+    /* -------------------------- global override ----------------------- */
+
+    #[test]
+    fn override_document_is_merged_but_settings_still_win() {
+        let override_yaml = r#"
+mixed-port: 1234
+log-level: debug
+tun:
+  mtu: 9000
+custom-key:
+  nested: true
+"#;
+        let merged = merge_full(
+            BASE_YAML,
+            &config(AppProxyMode::Override, false),
+            &[],
+            &dns_off(),
+            override_yaml,
+        );
+        let doc = parse(&merged);
+
+        assert_eq!(
+            num_at(&doc, "mixed-port"),
+            Some(7890),
+            "enforced settings must override the override document"
+        );
+        assert_eq!(text_at(&doc, "log-level").as_deref(), Some("info"));
+        assert!(
+            find(&doc, "custom-key").is_some(),
+            "unknown top-level keys must be injected verbatim"
+        );
+        let custom = find(&doc, "custom-key")
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .expect("custom-key mapping");
+        assert_eq!(find(&custom, "nested").and_then(|v| v.as_bool()), Some(true));
+
+        // `tun.mtu` survives because tun_enabled is false and the profile has no
+        // tun block to neuter.
+        assert_eq!(
+            find(&doc, "tun")
+                .and_then(|v| v.as_mapping())
+                .and_then(|tun| find(tun, "mtu"))
+                .and_then(|v| v.as_u64()),
+            Some(9000),
+            "override-only sections must reach the generated file"
+        );
+    }
+
+    #[test]
+    fn override_merges_recursively_into_existing_sections() {
+        let base = "dns:\n  enable: false\n  nameserver:\n    - 9.9.9.9\n  extra:\n    keep: 1\n";
+        let merged = merge_full(
+            base,
+            &config(AppProxyMode::Override, false),
+            &[],
+            &dns_off(),
+            "dns:\n  extra:\n    added: 2\n",
+        );
+        let block = find(&parse(&merged), "dns")
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .expect("dns block");
+        let extra = find(&block, "extra")
+            .and_then(|v| v.as_mapping())
+            .cloned()
+            .expect("extra mapping");
+
+        assert_eq!(find(&extra, "keep").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(find(&extra, "added").and_then(|v| v.as_u64()), Some(2));
+    }
+
+    #[test]
+    fn broken_or_non_mapping_override_is_ignored() {
+        let cfg = config(AppProxyMode::Override, false);
+
+        for bad in ["mixed-port: [unclosed", "- just\n- a\n- list\n"] {
+            let merged = merge_full(BASE_YAML, &cfg, &[], &dns_off(), bad);
+            let doc = parse(&merged);
+            assert_eq!(num_at(&doc, "mixed-port"), Some(7890));
+            assert_eq!(text_at(&doc, "mode").as_deref(), Some("rule"));
+        }
+    }
+
+    #[test]
+    fn full_merge_is_idempotent_with_every_layer() {
+        let cfg = config(AppProxyMode::Whitelist, true);
+        let rules = vec![user_rule("r1", "DOMAIN-SUFFIX", "example.com", "PROXY")];
+        let dns = DnsConfig::default();
+        let override_yaml = "custom:\n  a: 1\n";
+
+        let first = merge_full(BASE_YAML, &cfg, &rules, &dns, override_yaml);
+        let second = merge_full(&first, &cfg, &rules, &dns, override_yaml);
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn legacy_entry_point_matches_full_merge_with_defaults() {
+        let cfg = config(AppProxyMode::Override, true);
+        assert_eq!(
+            merge_runtime_config(BASE_YAML, &AppSettings::default(), &cfg).expect("legacy"),
+            merge_runtime_config_full(
+                BASE_YAML,
+                &AppSettings::default(),
+                &cfg,
+                &[],
+                &DnsConfig::default(),
+                ""
+            )
+            .expect("full"),
+            "merge_runtime_config must stay a pure forwarder"
         );
     }
 }

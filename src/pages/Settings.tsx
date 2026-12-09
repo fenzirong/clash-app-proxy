@@ -1,21 +1,30 @@
 /**
- * Settings — ports, network, TUN, appearance and core lifecycle.
+ * Settings centre — four tabs, Clash Verge Rev / Nyanpasu style.
  *
- * Owned by Worker D. Editing model: load into a draft, show the dirty state,
- * save once. Only `systemProxy` needs a side command (`setSystemProxy`) because
- * it mutates the OS configuration rather than the Mihomo runtime config.
+ *   1. 常规与系统   ports, network, TUN, desktop behaviour, delay test, appearance
+ *   2. DNS 中心     full `DnsConfig` editor + hot reload + fake-IP flush
+ *   3. 内核与 Geo   core lifecycle, release check / upgrade, geo data refresh
+ *   4. 备份与同步   local JSON export / import + WebDAV cloud sync
+ *
+ * Editing model: every source of truth (`AppSettings`, `DnsConfig`,
+ * `WebDavConfig`) is loaded into a draft, compared for dirtiness, and saved once.
+ * Only `systemProxy` needs a side command because it mutates the OS, not Mihomo.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   AlertCircle,
-  Check,
+  CheckCircle2,
+  Cloud,
   Cpu,
+  Database,
+  Download,
+  Eraser,
   Eye,
   EyeOff,
   Globe,
   Loader2,
-  Palette,
+  Monitor,
   Play,
   Power,
   RefreshCw,
@@ -23,99 +32,264 @@ import {
   Save,
   Server,
   Shield,
+  SlidersHorizontal,
+  Timer,
+  Upload,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
+import { useT } from '../i18n';
 import { tauriApi } from '../services/tauriApi';
+import { emitStateChanged, useAppStore } from '../stores/useAppStore';
 import type {
   AppLanguage,
   AppSettings,
+  BackupSummary,
+  CoreReleaseInfo,
   CoreStatus,
+  DnsConfig,
   LogLevel,
   ProxyMode,
   ThemeMode,
   TunStack,
+  WebDavConfig,
 } from '../types/clash';
 
 /* ------------------------------------------------------------------------- *
- * Local helpers
+ * Types & helpers
  * ------------------------------------------------------------------------- */
+
+type SettingsTab = 'general' | 'dns' | 'core' | 'backup';
+
+const TABS: Array<{ id: SettingsTab; labelKey: string; icon: LucideIcon }> = [
+  { id: 'general', labelKey: 'settings.tab.general', icon: SlidersHorizontal },
+  { id: 'dns', labelKey: 'settings.tab.dns', icon: Globe },
+  { id: 'core', labelKey: 'settings.tab.core', icon: Cpu },
+  { id: 'backup', labelKey: 'settings.tab.backup', icon: Cloud },
+];
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
-  return '操作失败，请确认 Mihomo 内核正在运行';
+  return 'IPC error';
 }
 
+/** 3725 -> "1h 2m"; language-neutral by design. */
 function formatUptime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return '—';
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const secs = Math.floor(seconds % 60);
-  if (hours > 0) return `${hours} 小时 ${minutes} 分`;
-  if (minutes > 0) return `${minutes} 分 ${secs} 秒`;
-  return `${secs} 秒`;
+  if (seconds < 60) return `${Math.floor(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${Math.floor(seconds % 60)}s`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ${minutes % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
-function applyTheme(theme: ThemeMode): void {
-  if (typeof document === 'undefined') return;
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const dark = theme === 'dark' || (theme === 'system' && prefersDark);
-  document.documentElement.classList.toggle('dark', dark);
-  document.documentElement.dataset.theme = theme;
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
 }
 
-function validPort(value: number): boolean {
-  return Number.isInteger(value) && value >= 1 && value <= 65535;
+/** ISO-8601 UTC -> local "2026-12-09 15:02". Falls back to the raw string. */
+function formatDateTime(iso?: string | null): string {
+  if (!iso) return '—';
+  const stamp = Date.parse(iso);
+  if (!Number.isFinite(stamp)) return iso;
+  const date = new Date(stamp);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`;
+}
+
+const toLines = (text: string): string[] =>
+  text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+
+const fromLines = (lines: string[] | undefined): string => (lines ?? []).join('\n');
+
+interface DnsText {
+  defaultNameserver: string;
+  nameserver: string;
+  fallback: string;
+  fakeIpFilter: string;
+}
+
+/** The DNS payload actually sent to the core: the textareas win. */
+function normalizeDns(config: DnsConfig, text: DnsText): DnsConfig {
+  return {
+    ...config,
+    defaultNameserver: toLines(text.defaultNameserver),
+    nameserver: toLines(text.nameserver),
+    fallback: toLines(text.fallback),
+    fakeIpFilter: toLines(text.fakeIpFilter),
+  };
+}
+
+const dnsTextOf = (config: DnsConfig): DnsText => ({
+  defaultNameserver: fromLines(config.defaultNameserver),
+  nameserver: fromLines(config.nameserver),
+  fallback: fromLines(config.fallback),
+  fakeIpFilter: fromLines(config.fakeIpFilter),
+});
+
+/** Trigger a browser download for an in-memory text blob. */
+function downloadTextFile(filename: string, text: string): void {
+  const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function backupFilename(): string {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  return `clash-app-proxy-backup-${stamp}.json`;
 }
 
 /* ------------------------------------------------------------------------- *
- * Small shared primitives (page-local, no cross-worker imports)
+ * Local primitives
  * ------------------------------------------------------------------------- */
 
-interface ToggleProps {
+function TabButton({
+  active,
+  icon: Icon,
+  label,
+  onClick,
+}: {
+  active: boolean;
+  icon: LucideIcon;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      onClick={onClick}
+      className={`flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-[12px] font-medium transition-colors duration-150 md:flex-none md:justify-start md:px-3 ${
+        active
+          ? 'bg-card text-foreground shadow-sm'
+          : 'text-muted-foreground hover:text-foreground'
+      }`}
+    >
+      <Icon className="size-3.5 shrink-0" strokeWidth={active ? 2.2 : 1.9} />
+      <span className="truncate">{label}</span>
+    </button>
+  );
+}
+
+interface SectionProps {
+  icon: LucideIcon;
+  title: string;
+  description?: string;
+  action?: ReactNode;
+  children: ReactNode;
+}
+
+function Section({ icon: Icon, title, description, action, children }: SectionProps) {
+  return (
+    <section className="card overflow-hidden">
+      <header className="flex items-start gap-2.5 border-b border-border px-3.5 py-2.5">
+        <span className="grid size-7 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
+          <Icon className="size-3.5" strokeWidth={2.1} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 className="text-[13px] font-semibold leading-tight">{title}</h2>
+          {description && (
+            <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{description}</p>
+          )}
+        </div>
+        {action && <div className="shrink-0">{action}</div>}
+      </header>
+      <div className="divide-y divide-border/70 px-3.5 py-1">{children}</div>
+    </section>
+  );
+}
+
+interface RowProps {
+  label: string;
+  hint?: string;
+  children?: ReactNode;
+  stack?: boolean;
+}
+
+function Row({ label, hint, children, stack }: RowProps) {
+  return (
+    <div
+      className={`flex gap-3 py-2.5 ${
+        stack ? 'flex-col' : 'flex-wrap items-center justify-between'
+      }`}
+    >
+      <div className="min-w-0">
+        <p className="text-[12px] font-medium text-foreground">{label}</p>
+        {hint && <p className="mt-0.5 text-[11px] leading-snug text-muted-foreground">{hint}</p>}
+      </div>
+      <div className={stack ? 'w-full' : 'shrink-0'}>{children}</div>
+    </div>
+  );
+}
+
+function Toggle({
+  checked,
+  onChange,
+  disabled,
+  label,
+}: {
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
   label: string;
-}
-
-function Toggle({ checked, onChange, disabled, label }: ToggleProps) {
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
+      title={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={[
-        'relative h-6 w-11 shrink-0 rounded-full transition-colors duration-200',
-        checked ? 'bg-primary' : 'bg-secondary',
-        disabled ? 'opacity-50' : '',
-      ].join(' ')}
+      className={`relative h-[22px] w-[38px] shrink-0 rounded-full border transition-colors duration-200 ${
+        checked ? 'border-primary bg-primary' : 'border-input/60 bg-secondary-hover'
+      } ${disabled ? 'cursor-not-allowed opacity-40' : 'cursor-pointer'}`}
     >
       <span
-        className={[
-          'absolute top-0.5 size-5 rounded-full bg-white shadow transition-all duration-200',
-          checked ? 'left-[22px]' : 'left-0.5',
-        ].join(' ')}
+        className={`pointer-events-none block size-[16px] rounded-full bg-white shadow-sm transition-transform duration-200 ${
+          checked ? 'translate-x-[19px]' : 'translate-x-[3px]'
+        }`}
       />
     </button>
   );
 }
 
-interface SegmentedProps<T extends string> {
+function Segmented<T extends string>({
+  value,
+  options,
+  onChange,
+  disabled,
+}: {
   value: T;
   options: Array<{ value: T; label: string }>;
   onChange: (next: T) => void;
   disabled?: boolean;
-}
-
-function Segmented<T extends string>({ value, options, onChange, disabled }: SegmentedProps<T>) {
+}) {
   return (
     <div className="flex items-center gap-0.5 rounded-md bg-secondary p-0.5">
       {options.map((option) => (
@@ -124,13 +298,11 @@ function Segmented<T extends string>({ value, options, onChange, disabled }: Seg
           type="button"
           disabled={disabled}
           onClick={() => onChange(option.value)}
-          className={[
-            'rounded-[6px] px-2.5 py-1 text-xs transition',
+          className={`rounded-[6px] px-2.5 py-1 text-[11.5px] transition-colors ${
             value === option.value
               ? 'bg-card text-foreground shadow-sm'
-              : 'text-muted-foreground hover:text-foreground',
-            disabled ? 'cursor-not-allowed opacity-60' : '',
-          ].join(' ')}
+              : 'text-muted-foreground hover:text-foreground'
+          } ${disabled ? 'cursor-not-allowed opacity-50' : ''}`}
         >
           {option.label}
         </button>
@@ -139,54 +311,76 @@ function Segmented<T extends string>({ value, options, onChange, disabled }: Seg
   );
 }
 
-interface SectionProps {
-  icon: LucideIcon;
-  title: string;
-  description?: string;
-  children: ReactNode;
-}
-
-function Section({ icon: Icon, title, description, children }: SectionProps) {
+function TextField({
+  value,
+  onChange,
+  type = 'text',
+  width = 'w-28',
+  mono = true,
+  placeholder,
+  ariaLabel,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  type?: 'text' | 'password' | 'number';
+  width?: string;
+  mono?: boolean;
+  placeholder?: string;
+  ariaLabel: string;
+}) {
   return (
-    <section className="card overflow-hidden">
-      <header className="flex items-start gap-2.5 border-b border-border px-3.5 py-2.5">
-        <span className="grid size-7 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
-          <Icon className="size-3.5" strokeWidth={2} />
-        </span>
-        <div className="min-w-0">
-          <h2 className="text-xs font-semibold">{title}</h2>
-          {description && (
-            <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-              {description}
-            </p>
-          )}
-        </div>
-      </header>
-      <div className="divide-y divide-border/70 px-3.5">{children}</div>
-    </section>
+    <input
+      type={type}
+      aria-label={ariaLabel}
+      className={`input h-7 py-0 text-[11.5px] ${width} ${mono ? 'font-mono' : ''}`}
+      value={value}
+      placeholder={placeholder}
+      spellCheck={false}
+      onChange={(event) => onChange(event.target.value)}
+    />
   );
 }
 
-interface RowProps {
+function TextAreaField({
+  label,
+  hint,
+  value,
+  onChange,
+  rows = 3,
+  placeholder,
+}: {
   label: string;
   hint?: string;
-  children: ReactNode;
-  stack?: boolean;
+  value: string;
+  onChange: (next: string) => void;
+  rows?: number;
+  placeholder?: string;
+}) {
+  return (
+    <div className="py-2.5">
+      <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-2">
+        <p className="font-mono text-[11.5px] font-medium text-foreground">{label}</p>
+        {hint && <p className="text-[10.5px] text-muted-foreground">{hint}</p>}
+      </div>
+      <textarea
+        className="input selectable w-full resize-y py-1.5 font-mono text-[11.5px] leading-relaxed"
+        rows={rows}
+        value={value}
+        placeholder={placeholder}
+        spellCheck={false}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </div>
+  );
 }
 
-function Row({ label, hint, children, stack }: RowProps) {
+function SummaryTile({ label, value }: { label: string; value: string }) {
   return (
-    <div
-      className={[
-        'flex gap-3 py-2.5',
-        stack ? 'flex-col' : 'flex-wrap items-center justify-between',
-      ].join(' ')}
-    >
-      <div className="min-w-0">
-        <p className="text-xs font-medium text-foreground">{label}</p>
-        {hint && <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">{hint}</p>}
-      </div>
-      <div className={stack ? 'w-full' : 'shrink-0'}>{children}</div>
+    <div className="rounded-md bg-secondary/60 px-2 py-1.5">
+      <p className="truncate font-mono text-[12px] font-semibold leading-tight tabular-nums text-foreground">
+        {value}
+      </p>
+      <p className="truncate text-[10px] leading-tight text-muted-foreground">{label}</p>
     </div>
   );
 }
@@ -196,34 +390,48 @@ function Row({ label, hint, children, stack }: RowProps) {
  * ------------------------------------------------------------------------- */
 
 export default function Settings() {
+  const { t } = useT();
+
+  const storeMemory = useAppStore((state) => state.memory);
+  const showToast = useAppStore((state) => state.showToast);
+
+  const [tab, setTab] = useState<SettingsTab>('general');
+
+  /* ---- settings draft --------------------------------------------------- */
   const [saved, setSaved] = useState<AppSettings | null>(null);
   const [draft, setDraft] = useState<AppSettings | null>(null);
-  const [status, setStatus] = useState<CoreStatus | null>(null);
-  const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [coreBusy, setCoreBusy] = useState<'start' | 'stop' | 'restart' | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [showSecret, setShowSecret] = useState(false);
-  const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
 
-  const toastTimer = useRef<number | null>(null);
-  const notify = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
-    setToast({ text, tone });
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
-  }, []);
+  /* ---- core ------------------------------------------------------------ */
+  const [status, setStatus] = useState<CoreStatus | null>(null);
+  const [coreBusy, setCoreBusy] = useState<'start' | 'stop' | 'restart' | null>(null);
+  const [release, setRelease] = useState<CoreReleaseInfo | null>(null);
+  const [releaseBusy, setReleaseBusy] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [geoBusy, setGeoBusy] = useState(false);
 
-  useEffect(
-    () => () => {
-      if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    },
-    [],
-  );
+  /* ---- dns ------------------------------------------------------------- */
+  const [dnsSaved, setDnsSaved] = useState<DnsConfig | null>(null);
+  const [dnsDraft, setDnsDraft] = useState<DnsConfig | null>(null);
+  const [dnsText, setDnsText] = useState<DnsText | null>(null);
+  const [dnsSaving, setDnsSaving] = useState(false);
+  const [flushing, setFlushing] = useState(false);
+
+  /* ---- backup / webdav ------------------------------------------------- */
+  const [webdavSaved, setWebdavSaved] = useState<WebDavConfig | null>(null);
+  const [webdavDraft, setWebdavDraft] = useState<WebDavConfig | null>(null);
+  const [showDavPassword, setShowDavPassword] = useState(false);
+  const [webdavSaving, setWebdavSaving] = useState(false);
+  const [webdavBusy, setWebdavBusy] = useState<'backup' | 'restore' | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [lastBackup, setLastBackup] = useState<BackupSummary | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   /* ---- load ------------------------------------------------------------ */
 
-  const load = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
+  const loadSettings = useCallback(async () => {
     try {
       const [nextSettings, nextStatus] = await Promise.all([
         tauriApi.getSettings(),
@@ -232,34 +440,69 @@ export default function Settings() {
       setSaved(nextSettings);
       setDraft(nextSettings);
       setStatus(nextStatus);
-      setError(null);
     } catch (err) {
-      setError(errorText(err));
-    } finally {
-      if (!silent) setLoading(false);
+      showToast({ text: errorText(err), tone: 'error' });
     }
-  }, []);
+  }, [showToast]);
+
+  const loadDns = useCallback(async () => {
+    try {
+      const config = await tauriApi.getDnsConfig();
+      setDnsSaved(config);
+      setDnsDraft(config);
+      setDnsText(dnsTextOf(config));
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    }
+  }, [showToast]);
+
+  const loadWebdav = useCallback(async () => {
+    try {
+      const config = await tauriApi.getWebDavConfig();
+      setWebdavSaved(config);
+      setWebdavDraft(config);
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    }
+  }, [showToast]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void loadSettings();
+    void loadDns();
+    void loadWebdav();
+  }, [loadSettings, loadDns, loadWebdav]);
 
   const patch = useCallback((partial: Partial<AppSettings>) => {
     setDraft((prev) => (prev ? { ...prev, ...partial } : prev));
   }, []);
 
-  const dirty = Boolean(saved && draft && JSON.stringify(saved) !== JSON.stringify(draft));
+  const settingsDirty = Boolean(saved && draft && JSON.stringify(saved) !== JSON.stringify(draft));
 
-  /* ---- save ------------------------------------------------------------ */
+  const dnsDirty = useMemo(() => {
+    if (!dnsSaved || !dnsDraft || !dnsText) return false;
+    return (
+      JSON.stringify(normalizeDns(dnsDraft, dnsText)) !==
+      JSON.stringify(normalizeDns(dnsSaved, dnsTextOf(dnsSaved)))
+    );
+  }, [dnsSaved, dnsDraft, dnsText]);
 
-  const save = useCallback(async () => {
+  const webdavDirty = Boolean(
+    webdavSaved && webdavDraft && JSON.stringify(webdavSaved) !== JSON.stringify(webdavDraft),
+  );
+
+  const dirty = settingsDirty || dnsDirty || webdavDirty;
+
+  /* ---- save settings --------------------------------------------------- */
+
+  const saveSettings = useCallback(async () => {
     if (!draft) return;
+    const validPort = (value: number) => Number.isInteger(value) && value >= 1 && value <= 65535;
     if (!validPort(draft.mixedPort) || !validPort(draft.controllerPort)) {
-      notify('端口必须是 1-65535 之间的整数', 'err');
+      showToast({ text: '1-65535', tone: 'error' });
       return;
     }
     if (draft.mixedPort === draft.controllerPort) {
-      notify('混合端口与控制器端口不能相同', 'err');
+      showToast({ text: 'mixed-port = external-controller', tone: 'error' });
       return;
     }
 
@@ -271,21 +514,56 @@ export default function Settings() {
       const next = await tauriApi.updateSettings(draft);
       setSaved(next);
       setDraft(next);
-      applyTheme(next.theme);
-      window.dispatchEvent(new Event('clash-state-changed'));
-      notify('设置已保存并同步到内核');
+      emitStateChanged({ source: 'settings-page', scope: 'settings' });
+      showToast({ key: 'toast.saved', tone: 'success' });
     } catch (err) {
-      notify(errorText(err), 'err');
+      showToast({ text: errorText(err), tone: 'error' });
     } finally {
       setSaving(false);
     }
-  }, [draft, notify, saved]);
+  }, [draft, saved, showToast]);
 
-  const reset = useCallback(() => {
-    if (!saved) return;
-    setDraft(saved);
-    notify('已撤销未保存的修改');
-  }, [notify, saved]);
+  const discardAll = useCallback(() => {
+    if (saved) setDraft(saved);
+    if (dnsSaved) {
+      setDnsDraft(dnsSaved);
+      setDnsText(dnsTextOf(dnsSaved));
+    }
+    if (webdavSaved) setWebdavDraft(webdavSaved);
+    showToast({ key: 'common.discard', tone: 'info' });
+  }, [dnsSaved, saved, showToast, webdavSaved]);
+
+  /* ---- dns ------------------------------------------------------------- */
+
+  const saveDns = useCallback(async () => {
+    if (!dnsDraft || !dnsText) return;
+    setDnsSaving(true);
+    try {
+      const payload = normalizeDns(dnsDraft, dnsText);
+      const next = await tauriApi.saveDnsConfig(payload);
+      setDnsSaved(next);
+      setDnsDraft(next);
+      setDnsText(dnsTextOf(next));
+      emitStateChanged({ source: 'settings-page', scope: 'all' });
+      showToast({ key: 'dns.saved', tone: 'success' });
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    } finally {
+      setDnsSaving(false);
+    }
+  }, [dnsDraft, dnsText, showToast]);
+
+  const flushFakeIp = useCallback(async () => {
+    setFlushing(true);
+    try {
+      await tauriApi.mihomoFlushFakeIp();
+      showToast({ key: 'dns.flushed', tone: 'success' });
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    } finally {
+      setFlushing(false);
+    }
+  }, [showToast]);
 
   /* ---- core ------------------------------------------------------------ */
 
@@ -300,156 +578,266 @@ export default function Settings() {
               ? await tauriApi.stopCore()
               : await tauriApi.restartCore();
         setStatus(next);
-        window.dispatchEvent(new Event('clash-state-changed'));
-        notify(
-          action === 'start' ? '内核已启动' : action === 'stop' ? '内核已停止' : '内核已重启',
-        );
+        emitStateChanged({ source: 'settings-page', scope: 'core' });
+        showToast({
+          key:
+            action === 'start'
+              ? 'toast.coreStarted'
+              : action === 'stop'
+                ? 'toast.coreStopped'
+                : 'toast.coreRestarted',
+          tone: action === 'stop' ? 'info' : 'success',
+        });
       } catch (err) {
-        notify(errorText(err), 'err');
+        showToast({ text: errorText(err), tone: 'error' });
       } finally {
         setCoreBusy(null);
       }
     },
-    [notify],
+    [showToast],
   );
 
   const refreshStatus = useCallback(async () => {
     try {
       setStatus(await tauriApi.getCoreStatus());
     } catch (err) {
-      notify(errorText(err), 'err');
+      showToast({ text: errorText(err), tone: 'error' });
     }
-  }, [notify]);
+  }, [showToast]);
+
+  const checkRelease = useCallback(async () => {
+    setReleaseBusy(true);
+    try {
+      setRelease(await tauriApi.checkCoreLatestRelease());
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    } finally {
+      setReleaseBusy(false);
+    }
+  }, [showToast]);
+
+  const upgradeCore = useCallback(async () => {
+    setDownloading(true);
+    try {
+      await tauriApi.downloadMihomoCore();
+      showToast({ key: 'coreTab.releaseDownloaded', tone: 'success' });
+      setStatus(await tauriApi.getCoreStatus());
+      emitStateChanged({ source: 'settings-page', scope: 'core' });
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    } finally {
+      setDownloading(false);
+    }
+  }, [showToast]);
+
+  const updateGeo = useCallback(async () => {
+    setGeoBusy(true);
+    try {
+      await tauriApi.mihomoUpdateGeo();
+      showToast({ key: 'geo.updated', tone: 'success' });
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    } finally {
+      setGeoBusy(false);
+    }
+  }, [showToast]);
+
+  /* ---- backup ---------------------------------------------------------- */
+
+  const exportBackup = useCallback(async () => {
+    setExporting(true);
+    try {
+      const json = await tauriApi.exportBackupJson();
+      downloadTextFile(backupFilename(), json);
+      setLastBackup({
+        exportedAt: new Date().toISOString(),
+        profileCount: 0,
+        appRuleCount: 0,
+        userRuleCount: 0,
+      });
+      showToast({ key: 'backup.exported', tone: 'success' });
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    } finally {
+      setExporting(false);
+    }
+  }, [showToast]);
+
+  const handleImportFile = useCallback(
+    async (file: File | null) => {
+      if (!file) return;
+      if (!window.confirm(t('backup.confirmImport'))) return;
+      setImporting(true);
+      try {
+        const text = await file.text();
+        const summary = await tauriApi.importBackupJson(text);
+        setLastBackup(summary);
+        await Promise.all([loadSettings(), loadDns(), loadWebdav()]);
+        emitStateChanged({ source: 'settings-page', scope: 'all' });
+        showToast({ key: 'backup.imported', tone: 'success' });
+      } catch (err) {
+        showToast({ text: errorText(err), tone: 'error' });
+      } finally {
+        setImporting(false);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+      }
+    },
+    [loadDns, loadSettings, loadWebdav, showToast, t],
+  );
+
+  const saveWebdav = useCallback(async () => {
+    if (!webdavDraft) return;
+    setWebdavSaving(true);
+    try {
+      const next = await tauriApi.saveWebDavConfig(webdavDraft);
+      setWebdavSaved(next);
+      setWebdavDraft(next);
+      showToast({ key: 'webdav.saved', tone: 'success' });
+    } catch (err) {
+      showToast({ text: errorText(err), tone: 'error' });
+    } finally {
+      setWebdavSaving(false);
+    }
+  }, [webdavDraft, showToast]);
+
+  const webdavAction = useCallback(
+    async (action: 'backup' | 'restore') => {
+      if (action === 'restore' && !window.confirm(t('webdav.confirmRestore'))) return;
+      setWebdavBusy(action);
+      try {
+        const summary =
+          action === 'backup'
+            ? await tauriApi.webdavBackupNow()
+            : await tauriApi.webdavRestoreNow();
+        setLastBackup(summary);
+        if (action === 'restore') {
+          await Promise.all([loadSettings(), loadDns(), loadWebdav()]);
+          emitStateChanged({ source: 'settings-page', scope: 'all' });
+        }
+        showToast({
+          key: action === 'backup' ? 'webdav.backedUp' : 'webdav.restored',
+          tone: 'success',
+        });
+      } catch (err) {
+        showToast({ text: errorText(err), tone: 'error' });
+      } finally {
+        setWebdavBusy(null);
+      }
+    },
+    [loadDns, loadSettings, loadWebdav, showToast, t],
+  );
 
   /* ---- render ---------------------------------------------------------- */
 
-  if (loading && !draft) {
+  if (!draft) {
     return (
-      <div className="scroll-area h-full">
-        <div className="mx-auto w-full max-w-[900px] space-y-3 px-4 py-4 sm:px-6 sm:py-5">
-          {Array.from({ length: 4 }, (_, index) => (
-            <div
-              key={index}
-              className="h-[132px] animate-pulse-soft rounded-lg border border-border bg-card"
-            />
-          ))}
-        </div>
+      <div className="space-y-3">
+        {Array.from({ length: 4 }, (_, index) => (
+          <div key={index} className="card h-[124px] animate-pulse-soft bg-secondary/40" />
+        ))}
+        <p className="text-center text-xs text-muted-foreground">{t('common.loading')}</p>
       </div>
     );
   }
 
-  if (!draft) {
-    return (
-      <div className="scroll-area h-full">
-        <div className="mx-auto flex h-full max-w-[900px] flex-col items-center justify-center gap-3 px-4 py-10 text-center">
-          <AlertCircle className="size-7 text-rose-500" strokeWidth={1.7} />
-          <p className="text-sm">无法读取设置</p>
-          <p className="max-w-sm text-xs text-muted-foreground">{error ?? '未知错误'}</p>
-          <button type="button" className="btn btn-primary" onClick={() => void load()}>
-            <RefreshCw className="size-4" strokeWidth={2} /> 重试
+  const running = Boolean(status?.running);
+
+  return (
+    <div className="space-y-3">
+      {/* ============================================================= header */}
+      <div className="flex flex-wrap items-start gap-3">
+        <div className="mr-auto min-w-0">
+          <h1 className="flex items-center gap-2 text-[17px] leading-tight">
+            {t('settings.title')}
+            {dirty && (
+              <span className="badge bg-warning/10 text-warning">{t('settings.dirty')}</span>
+            )}
+          </h1>
+          <p className="mt-0.5 text-[11.5px] leading-snug text-muted-foreground">
+            {t('settings.subtitle')}
+          </p>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            className="btn btn-secondary h-8 px-2.5 text-[12px]"
+            onClick={discardAll}
+            disabled={!dirty}
+          >
+            <RotateCcw className="size-3.5" strokeWidth={2} />
+            {t('common.discard')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary h-8 px-3 text-[12px]"
+            onClick={() => void saveSettings()}
+            disabled={!settingsDirty || saving}
+          >
+            {saving ? (
+              <Loader2 className="size-3.5 animate-spin" strokeWidth={2.2} />
+            ) : (
+              <Save className="size-3.5" strokeWidth={2.1} />
+            )}
+            {t('common.save')}
           </button>
         </div>
       </div>
-    );
-  }
 
-  return (
-    <div className="scroll-area h-full">
-      <div className="mx-auto w-full max-w-[900px] px-4 py-4 pb-8 sm:px-6 sm:py-5">
-        {/* header */}
-        <div className="flex flex-wrap items-start gap-3">
-          <div className="mr-auto min-w-0">
-            <h1 className="flex items-center gap-2 text-lg leading-tight">
-              设置
-              {dirty && (
-                <span className="badge bg-amber-500/10 text-amber-600 dark:text-amber-400">
-                  未保存
-                </span>
-              )}
-            </h1>
-            <p className="mt-0.5 text-xs text-muted-foreground">端口、网络、TUN、外观与内核控制</p>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={reset}
-              disabled={!dirty || saving}
-            >
-              <RotateCcw className="size-4" strokeWidth={1.9} />
-              撤销
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void save()}
-              disabled={!dirty || saving}
-            >
-              {saving ? (
-                <Loader2 className="size-4 animate-spin" strokeWidth={2} />
-              ) : (
-                <Save className="size-4" strokeWidth={2} />
-              )}
-              保存
-            </button>
-          </div>
-        </div>
+      {/* =============================================================== tabs */}
+      <div
+        role="tablist"
+        className="flex w-full items-center gap-0.5 rounded-lg bg-secondary p-0.5"
+      >
+        {TABS.map((item) => (
+          <TabButton
+            key={item.id}
+            active={tab === item.id}
+            icon={item.icon}
+            label={t(item.labelKey)}
+            onClick={() => setTab(item.id)}
+          />
+        ))}
+      </div>
 
-        {error && (
-          <div className="mt-3 flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
-            <AlertCircle className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} />
-            <span className="min-w-0 break-words">{error}</span>
-          </div>
-        )}
-
-        <div className="mt-4 space-y-3">
-          {/* ---- proxy ports ---- */}
+      {/* ============================================================ general */}
+      {tab === 'general' && (
+        <div className="space-y-3">
           <Section
             icon={Server}
-            title="代理端口"
-            description="混合端口同时接受 HTTP 与 SOCKS5；控制器端口供本应用与第三方面板调用。"
+            title={t('settings.general.portsTitle')}
+            description={t('settings.general.portsDesc')}
           >
-            <Row label="混合端口 (mixed-port)" hint="浏览器与系统代理使用的入口">
-              <input
+            <Row label={t('setting.mixedPort')} hint={t('setting.mixedPortDesc')}>
+              <TextField
+                ariaLabel={t('setting.mixedPort')}
                 type="number"
-                min={1}
-                max={65535}
-                className="input w-28 text-right font-mono text-xs"
-                value={draft.mixedPort}
-                onChange={(event) => {
-                  const next = Number.parseInt(event.target.value, 10);
-                  patch({ mixedPort: Number.isNaN(next) ? 0 : next });
-                }}
+                value={String(draft.mixedPort)}
+                onChange={(next) => patch({ mixedPort: Number.parseInt(next, 10) || 0 })}
               />
             </Row>
-            <Row label="控制器端口 (external-controller)" hint="Mihomo RESTful API，本地回环">
-              <input
+            <Row label={t('setting.controllerPort')} hint={t('setting.controllerPortDesc')}>
+              <TextField
+                ariaLabel={t('setting.controllerPort')}
                 type="number"
-                min={1}
-                max={65535}
-                className="input w-28 text-right font-mono text-xs"
-                value={draft.controllerPort}
-                onChange={(event) => {
-                  const next = Number.parseInt(event.target.value, 10);
-                  patch({ controllerPort: Number.isNaN(next) ? 0 : next });
-                }}
+                value={String(draft.controllerPort)}
+                onChange={(next) => patch({ controllerPort: Number.parseInt(next, 10) || 0 })}
               />
             </Row>
-            <Row label="控制器密钥 (secret)" hint="留空表示不校验；仅本机可见">
-              <div className="relative w-48">
+            <Row label={t('setting.controllerSecret')} hint={t('setting.controllerSecretDesc')}>
+              <div className="relative w-40">
                 <input
                   type={showSecret ? 'text' : 'password'}
-                  className="input w-full pr-8 font-mono text-xs"
+                  aria-label={t('setting.controllerSecret')}
+                  className="input h-7 w-full py-0 pr-7 font-mono text-[11.5px]"
                   value={draft.controllerSecret}
                   onChange={(event) => patch({ controllerSecret: event.target.value })}
-                  placeholder="（空）"
                   spellCheck={false}
                 />
                 <button
                   type="button"
-                  aria-label={showSecret ? '隐藏密钥' : '显示密钥'}
+                  aria-label={t('setting.controllerSecret')}
                   onClick={() => setShowSecret((prev) => !prev)}
-                  className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+                  className="absolute right-0.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
                 >
                   {showSecret ? (
                     <EyeOff className="size-3.5" strokeWidth={2} />
@@ -459,61 +847,60 @@ export default function Settings() {
                 </button>
               </div>
             </Row>
-            <Row label="代理模式 (mode)" hint="规则 / 全局 / 直连；应用分流仅在规则模式生效">
+            <Row label={t('mode.label')} hint={t('setting.proxyModeDesc')}>
               <Segmented<ProxyMode>
                 value={draft.proxyMode}
                 onChange={(value) => patch({ proxyMode: value })}
                 options={[
-                  { value: 'rule', label: '规则' },
-                  { value: 'global', label: '全局' },
-                  { value: 'direct', label: '直连' },
+                  { value: 'rule', label: t('mode.ruleShort') },
+                  { value: 'global', label: t('mode.globalShort') },
+                  { value: 'direct', label: t('mode.directShort') },
                 ]}
               />
             </Row>
           </Section>
 
-          {/* ---- network ---- */}
-          <Section icon={Globe} title="网络" description="入站监听与系统代理行为。">
-            <Row label="允许局域网连接 (allow-lan)" hint="同一网络内的其他设备可经由本机代理">
+          <Section
+            icon={Globe}
+            title={t('settings.general.networkTitle')}
+            description={t('settings.general.networkDesc')}
+          >
+            <Row label={t('setting.allowLan')} hint={t('setting.allowLanDesc')}>
               <Toggle
-                label="允许局域网连接"
+                label={t('setting.allowLan')}
                 checked={draft.allowLan}
                 onChange={(value) => patch({ allowLan: value })}
               />
             </Row>
-            <Row label="IPv6" hint="解析并连接 IPv6 目标；部分机场不兼容">
+            <Row label={t('setting.ipv6')} hint={t('setting.ipv6Desc')}>
               <Toggle
-                label="启用 IPv6"
+                label={t('setting.ipv6')}
                 checked={draft.ipv6}
                 onChange={(value) => patch({ ipv6: value })}
               />
             </Row>
-            <Row
-              label="系统代理 (system proxy)"
-              hint="保存时写入操作系统代理设置（需要相应权限）"
-            >
+            <Row label={t('setting.systemProxy')} hint={t('setting.systemProxyDesc')}>
               <Toggle
-                label="启用系统代理"
+                label={t('setting.systemProxy')}
                 checked={draft.systemProxy}
                 onChange={(value) => patch({ systemProxy: value })}
               />
             </Row>
           </Section>
 
-          {/* ---- tun ---- */}
           <Section
             icon={Shield}
-            title="TUN 模式"
-            description="虚拟网卡接管全局流量；开启后应用分流可同时写入 include/exclude-process。"
+            title={t('settings.general.tunTitle')}
+            description={t('settings.general.tunDesc')}
           >
-            <Row label="启用 TUN" hint="需要管理员 / root 权限与系统 TUN 驱动">
+            <Row label={t('setting.tun')} hint={t('setting.tunEnabledDesc')}>
               <Toggle
-                label="启用 TUN"
+                label={t('setting.tun')}
                 checked={draft.tunEnabled}
                 onChange={(value) => patch({ tunEnabled: value })}
               />
             </Row>
-            <Row label="栈 (stack)" hint="system 兼容性最好，gvisor 性能更稳，mixed 自动选择">
+            <Row label={t('setting.tunStackLabel')} hint={t('setting.tunStackDesc')}>
               <Segmented<TunStack>
                 value={draft.tunStack}
                 onChange={(value) => patch({ tunStack: value })}
@@ -527,20 +914,75 @@ export default function Settings() {
             </Row>
           </Section>
 
-          {/* ---- appearance ---- */}
-          <Section icon={Palette} title="外观" description="主题与界面语言。">
-            <Row label="主题" hint="跟随系统 / 浅色 / 深色">
+          <Section
+            icon={Monitor}
+            title={t('settings.general.desktopTitle')}
+            description={t('settings.general.desktopDesc')}
+          >
+            <Row label={t('setting.closeToTray')} hint={t('setting.closeToTrayDesc')}>
+              <Toggle
+                label={t('setting.closeToTray')}
+                checked={draft.closeToTray}
+                onChange={(value) => patch({ closeToTray: value })}
+              />
+            </Row>
+            <Row label={t('setting.silentStart')} hint={t('setting.silentStartDesc')}>
+              <Toggle
+                label={t('setting.silentStart')}
+                checked={draft.silentStart}
+                onChange={(value) => patch({ silentStart: value })}
+              />
+            </Row>
+            <Row label={t('setting.autoLaunch')} hint={t('setting.autoLaunchDesc')}>
+              <Toggle
+                label={t('setting.autoLaunch')}
+                checked={draft.autoLaunch}
+                onChange={(value) => patch({ autoLaunch: value })}
+              />
+            </Row>
+          </Section>
+
+          <Section
+            icon={Timer}
+            title={t('settings.general.delayTitle')}
+            description={t('settings.general.delayDesc')}
+          >
+            <Row stack label={t('setting.delayTestUrl')} hint={t('setting.delayTestUrlDesc')}>
+              <TextField
+                ariaLabel={t('setting.delayTestUrl')}
+                width="w-full"
+                value={draft.delayTestUrl}
+                onChange={(next) => patch({ delayTestUrl: next })}
+                placeholder="https://www.gstatic.com/generate_204"
+              />
+            </Row>
+            <Row label={t('setting.delayTestTimeout')} hint={t('setting.delayTestTimeoutDesc')}>
+              <TextField
+                ariaLabel={t('setting.delayTestTimeout')}
+                type="number"
+                value={String(draft.delayTestTimeoutMs)}
+                onChange={(next) => patch({ delayTestTimeoutMs: Number.parseInt(next, 10) || 0 })}
+              />
+            </Row>
+          </Section>
+
+          <Section
+            icon={SlidersHorizontal}
+            title={t('settings.general.appearanceTitle')}
+            description={t('settings.general.appearanceDesc')}
+          >
+            <Row label={t('setting.theme')} hint={t('setting.themeDesc')}>
               <Segmented<ThemeMode>
                 value={draft.theme}
                 onChange={(value) => patch({ theme: value })}
                 options={[
-                  { value: 'system', label: '跟随系统' },
-                  { value: 'light', label: '浅色' },
-                  { value: 'dark', label: '深色' },
+                  { value: 'system', label: t('theme.system') },
+                  { value: 'light', label: t('theme.light') },
+                  { value: 'dark', label: t('theme.dark') },
                 ]}
               />
             </Row>
-            <Row label="语言" hint="界面文案语言（默认简体中文）">
+            <Row label={t('setting.language')} hint={t('setting.languageDesc')}>
               <Segmented<AppLanguage>
                 value={draft.language}
                 onChange={(value) => patch({ language: value })}
@@ -551,26 +993,157 @@ export default function Settings() {
               />
             </Row>
           </Section>
+        </div>
+      )}
 
-          {/* ---- core ---- */}
+      {/* ================================================================ dns */}
+      {tab === 'dns' && dnsDraft && dnsText && (
+        <div className="space-y-3">
+          <Section
+            icon={Globe}
+            title={t('dns.title')}
+            description={t('dns.desc')}
+            action={
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void flushFakeIp()}
+                  disabled={flushing || !running}
+                  className="btn btn-secondary h-7 px-2 text-[11.5px]"
+                >
+                  {flushing ? (
+                    <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                  ) : (
+                    <Eraser className="size-3" strokeWidth={2.2} />
+                  )}
+                  {t('dns.flushFakeIp')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void saveDns()}
+                  disabled={!dnsDirty || dnsSaving}
+                  className="btn btn-primary h-7 px-2.5 text-[11.5px]"
+                >
+                  {dnsSaving ? (
+                    <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                  ) : (
+                    <Save className="size-3" strokeWidth={2.2} />
+                  )}
+                  {t('common.saveAndReload')}
+                </button>
+              </div>
+            }
+          >
+            <Row label={t('dns.enable')} hint={t('dns.enableDesc')}>
+              <Toggle
+                label={t('dns.enable')}
+                checked={dnsDraft.enable}
+                onChange={(value) => setDnsDraft({ ...dnsDraft, enable: value })}
+              />
+            </Row>
+            <Row label={t('dns.enhancedMode')} hint={t('dns.enhancedModeDesc')}>
+              <Segmented<string>
+                value={dnsDraft.enhancedMode}
+                onChange={(value) => setDnsDraft({ ...dnsDraft, enhancedMode: value })}
+                disabled={!dnsDraft.enable}
+                options={[
+                  { value: 'fake-ip', label: t('dns.mode.fakeIp') },
+                  { value: 'redir-host', label: t('dns.mode.redirHost') },
+                ]}
+              />
+            </Row>
+            <Row label={t('dns.fakeIpRange')} hint={t('dns.fakeIpRangeDesc')}>
+              <TextField
+                ariaLabel={t('dns.fakeIpRange')}
+                width="w-40"
+                value={dnsDraft.fakeIpRange}
+                onChange={(next) => setDnsDraft({ ...dnsDraft, fakeIpRange: next })}
+                placeholder="198.18.0.1/16"
+              />
+            </Row>
+            <Row label={t('dns.respectRules')} hint={t('dns.respectRulesDesc')}>
+              <Toggle
+                label={t('dns.respectRules')}
+                checked={dnsDraft.respectRules}
+                onChange={(value) => setDnsDraft({ ...dnsDraft, respectRules: value })}
+              />
+            </Row>
+            <Row label={t('dns.preferH3')} hint={t('dns.preferH3Desc')}>
+              <Toggle
+                label={t('dns.preferH3')}
+                checked={dnsDraft.preferH3}
+                onChange={(value) => setDnsDraft({ ...dnsDraft, preferH3: value })}
+              />
+            </Row>
+            <TextAreaField
+              label="default-nameserver"
+              hint={t('dns.defaultNameserverDesc')}
+              value={dnsText.defaultNameserver}
+              onChange={(next) => setDnsText({ ...dnsText, defaultNameserver: next })}
+              rows={2}
+              placeholder="223.5.5.5"
+            />
+            <TextAreaField
+              label="nameserver"
+              hint={t('dns.nameserverDesc')}
+              value={dnsText.nameserver}
+              onChange={(next) => setDnsText({ ...dnsText, nameserver: next })}
+              rows={3}
+              placeholder="https://doh.pub/dns-query"
+            />
+            <TextAreaField
+              label="fallback"
+              hint={t('dns.fallbackDesc')}
+              value={dnsText.fallback}
+              onChange={(next) => setDnsText({ ...dnsText, fallback: next })}
+              rows={3}
+              placeholder="https://1.1.1.1/dns-query"
+            />
+            <TextAreaField
+              label="fake-ip-filter"
+              hint={t('dns.fakeIpFilterDesc')}
+              value={dnsText.fakeIpFilter}
+              onChange={(next) => setDnsText({ ...dnsText, fakeIpFilter: next })}
+              rows={4}
+              placeholder="*.lan"
+            />
+          </Section>
+
+          <p className="px-1 text-[10.5px] leading-snug text-muted-foreground">
+            {t('dns.multilineHint')} · {t('dns.hotReloadHint')}
+          </p>
+        </div>
+      )}
+
+      {/* =============================================================== core */}
+      {tab === 'core' && (
+        <div className="space-y-3">
           <Section
             icon={Cpu}
-            title="内核"
-            description="Mihomo 进程状态与启动行为；内核二进制与 GUI 版本独立升级。"
+            title={t('coreTab.title')}
+            description={t('coreTab.desc')}
+            action={
+              <button
+                type="button"
+                onClick={() => void refreshStatus()}
+                className="rounded p-1 text-muted-foreground hover:bg-secondary hover:text-foreground"
+                aria-label={t('common.refresh')}
+                title={t('common.refresh')}
+              >
+                <RefreshCw className="size-3.5" strokeWidth={2} />
+              </button>
+            }
           >
-            <Row stack label="运行状态" hint={status ? `平台 ${status.platform}` : '正在读取…'}>
+            <Row stack label={t('core.title')} hint={status ? status.platform : t('common.loading')}>
               <div className="w-full rounded-md border border-border bg-secondary/50 px-3 py-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] font-medium">
                     <span
-                      className={[
-                        'size-2 rounded-full',
-                        status?.running
-                          ? 'animate-pulse-soft bg-emerald-500'
-                          : 'bg-muted-foreground',
-                      ].join(' ')}
+                      className={`size-2 rounded-full ${
+                        running ? 'animate-pulse-soft bg-success' : 'bg-muted-foreground/45'
+                      }`}
                     />
-                    {status?.running ? '运行中' : '已停止'}
+                    {running ? t('core.running') : t('core.stopped')}
                   </span>
                   {status?.version && (
                     <span className="badge bg-secondary text-muted-foreground">
@@ -578,41 +1151,37 @@ export default function Settings() {
                     </span>
                   )}
                   {status && !status.coreFound && (
-                    <span className="badge badge-reject">未找到内核</span>
+                    <span className="badge badge-reject">{t('core.notFound')}</span>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void refreshStatus()}
-                    className="ml-auto rounded p-1 text-muted-foreground hover:text-foreground"
-                    title="刷新状态"
-                  >
-                    <RefreshCw className="size-3.5" strokeWidth={2} />
-                  </button>
+                  <span className="ml-auto badge bg-secondary text-muted-foreground">
+                    {t('common.uptime')} {formatUptime(status?.uptimeSeconds ?? 0)}
+                  </span>
                 </div>
 
-                <dl className="mt-2 grid gap-1 text-[11px] text-muted-foreground sm:grid-cols-2">
-                  <div className="min-w-0">
-                    <dt className="inline">控制器：</dt>
-                    <dd className="inline selectable font-mono text-foreground">
+                <dl className="mt-2 space-y-1 text-[11px] text-muted-foreground">
+                  <div className="flex gap-1">
+                    <dt className="shrink-0">{t('core.controller')}:</dt>
+                    <dd className="selectable min-w-0 break-all font-mono text-foreground">
                       {status?.controllerUrl || '—'}
                     </dd>
                   </div>
-                  <div className="min-w-0">
-                    <dt className="inline">运行时长：</dt>
-                    <dd className="inline font-mono text-foreground">
-                      {status ? formatUptime(status.uptimeSeconds) : '—'}
+                  <div className="flex gap-1">
+                    <dt className="shrink-0">{t('coreTab.memory')}:</dt>
+                    <dd className="font-mono text-foreground">
+                      {formatBytes(storeMemory.inuse)}
+                      {storeMemory.oslimit > 0 ? ` / ${formatBytes(storeMemory.oslimit)}` : ''}
                     </dd>
                   </div>
-                  <div className="min-w-0 sm:col-span-2">
-                    <dt className="inline">内核路径：</dt>
-                    <dd className="inline selectable break-all font-mono text-foreground">
-                      {status?.corePath || '(未配置)'}
+                  <div className="flex gap-1">
+                    <dt className="shrink-0">{t('dash.corePath')}:</dt>
+                    <dd className="selectable min-w-0 break-all font-mono text-foreground">
+                      {status?.corePath || '—'}
                     </dd>
                   </div>
                 </dl>
 
                 {status?.lastError && (
-                  <p className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-600 dark:text-rose-400">
+                  <p className="mt-2 rounded border border-danger/30 bg-danger/10 px-2 py-1 text-[11px] text-danger">
                     {status.lastError}
                   </p>
                 )}
@@ -620,8 +1189,8 @@ export default function Settings() {
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   <button
                     type="button"
-                    className="btn btn-secondary h-7 px-2 text-[11px]"
-                    disabled={coreBusy !== null || status?.running === true}
+                    className="btn btn-secondary h-7 px-2 text-[11.5px]"
+                    disabled={coreBusy !== null || running}
                     onClick={() => void runCore('start')}
                   >
                     {coreBusy === 'start' ? (
@@ -629,12 +1198,12 @@ export default function Settings() {
                     ) : (
                       <Play className="size-3" strokeWidth={2.4} />
                     )}
-                    启动
+                    {t('core.start')}
                   </button>
                   <button
                     type="button"
-                    className="btn btn-secondary h-7 px-2 text-[11px]"
-                    disabled={coreBusy !== null || status?.running === false}
+                    className="btn btn-secondary h-7 px-2 text-[11.5px]"
+                    disabled={coreBusy !== null || !running}
                     onClick={() => void runCore('stop')}
                   >
                     {coreBusy === 'stop' ? (
@@ -642,11 +1211,11 @@ export default function Settings() {
                     ) : (
                       <Power className="size-3" strokeWidth={2.4} />
                     )}
-                    停止
+                    {t('core.stop')}
                   </button>
                   <button
                     type="button"
-                    className="btn btn-secondary h-7 px-2 text-[11px]"
+                    className="btn btn-secondary h-7 px-2 text-[11.5px]"
                     disabled={coreBusy !== null}
                     onClick={() => void runCore('restart')}
                   >
@@ -655,15 +1224,16 @@ export default function Settings() {
                     ) : (
                       <RotateCcw className="size-3" strokeWidth={2.4} />
                     )}
-                    重启
+                    {t('core.restart')}
                   </button>
                 </div>
               </div>
             </Row>
 
-            <Row label="内核日志级别" hint="debug 会显著增加日志量">
+            <Row label={t('setting.logLevel')} hint={t('setting.coreLogLevelDesc')}>
               <select
-                className="input w-32 py-1 text-xs"
+                aria-label={t('setting.logLevel')}
+                className="input h-7 w-28 py-0 text-[11.5px]"
                 value={draft.logLevel}
                 onChange={(event) => patch({ logLevel: event.target.value as LogLevel })}
               >
@@ -674,45 +1244,348 @@ export default function Settings() {
                 <option value="debug">debug</option>
               </select>
             </Row>
-
-            <Row label="随应用启动内核" hint="GUI 打开时自动拉起 Mihomo">
+            <Row label={t('setting.autoStartCore')} hint={t('setting.autoStartCoreDesc')}>
               <Toggle
-                label="随应用启动内核"
+                label={t('setting.autoStartCore')}
                 checked={draft.autoStartCore}
                 onChange={(value) => patch({ autoStartCore: value })}
               />
             </Row>
+          </Section>
 
+          <Section
+            icon={Download}
+            title={t('coreTab.releaseCheck')}
+            description={t('coreTab.desc')}
+            action={
+              <button
+                type="button"
+                onClick={() => void checkRelease()}
+                disabled={releaseBusy}
+                className="btn btn-secondary h-7 px-2 text-[11.5px]"
+              >
+                {releaseBusy ? (
+                  <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                ) : (
+                  <RefreshCw className="size-3" strokeWidth={2.2} />
+                )}
+                {releaseBusy ? t('coreTab.releaseChecking') : t('common.refresh')}
+              </button>
+            }
+          >
             <Row
               stack
-              label="Mihomo 二进制路径"
-              hint="按以下顺序查找，找不到时状态会显示「未找到内核」"
+              label={t('coreTab.releaseCurrent')}
+              hint={
+                release
+                  ? release.hasUpdate
+                    ? t('coreTab.releaseAvailable', { version: release.latestVersion })
+                    : t('coreTab.releaseUpToDate')
+                  : t('coreTab.releaseCheck')
+              }
             >
-              <ul className="w-full space-y-1 rounded-md bg-secondary/60 px-3 py-2 font-mono text-[11px] leading-relaxed text-muted-foreground">
-                <li>1. 应用数据目录 cores/mihomo.exe（Windows）或 cores/mihomo</li>
-                <li>2. 打包资源目录 resources/mihomo(.exe)</li>
-                <li>3. 环境变量 MIHOMO_PATH 指向的绝对路径</li>
-                <li>4. 与 GUI 可执行文件同目录</li>
+              <div className="w-full rounded-md border border-border bg-secondary/50 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11.5px]">
+                  <span className="text-muted-foreground">
+                    {t('coreTab.releaseCurrent')}{' '}
+                    <span className="text-foreground">
+                      {release?.currentVersion ?? status?.version ?? '—'}
+                    </span>
+                  </span>
+                  <span className="text-muted-foreground">
+                    {t('coreTab.releaseLatest')}{' '}
+                    <span className="text-foreground">{release?.latestVersion ?? '—'}</span>
+                  </span>
+                  {release && (
+                    <span
+                      className={`badge ${
+                        release.hasUpdate
+                          ? 'bg-warning/10 text-warning'
+                          : 'bg-success/10 text-success'
+                      }`}
+                    >
+                      {release.hasUpdate
+                        ? t('coreTab.releaseAvailable', { version: release.latestVersion })
+                        : t('coreTab.releaseUpToDate')}
+                    </span>
+                  )}
+                </div>
+                {release && (
+                  <p className="mt-1 selectable break-all font-mono text-[10.5px] text-muted-foreground">
+                    {release.assetName} · {formatDateTime(release.publishedAt)}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void upgradeCore()}
+                  disabled={downloading || coreBusy !== null}
+                  className="btn btn-primary mt-2 h-7 px-2.5 text-[11.5px]"
+                >
+                  {downloading ? (
+                    <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                  ) : (
+                    <Download className="size-3" strokeWidth={2.2} />
+                  )}
+                  {downloading ? t('coreTab.releaseDownloading') : t('coreTab.releaseDownload')}
+                </button>
+              </div>
+            </Row>
+
+            <Row stack label={t('coreTab.binaryPath')} hint={t('dash.corePath')}>
+              <ul className="w-full space-y-0.5 rounded-md bg-secondary/60 px-3 py-2 font-mono text-[10.5px] leading-relaxed text-muted-foreground">
+                <li>1. cores/mihomo(.exe)</li>
+                <li>2. resources/mihomo(.exe)</li>
+                <li>3. $MIHOMO_PATH</li>
+                <li>4. ./mihomo(.exe)</li>
               </ul>
             </Row>
           </Section>
-        </div>
 
-        {/* toast */}
-        {toast && (
-          <div
-            className={[
-              'fixed bottom-4 left-1/2 z-[60] flex -translate-x-1/2 items-center gap-1.5 rounded-md border px-3 py-2 text-xs shadow-pop animate-slide-up',
-              toast.tone === 'ok'
-                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
-            ].join(' ')}
+          <Section
+            icon={Database}
+            title={t('geo.title')}
+            description={t('geo.desc')}
+            action={
+              <button
+                type="button"
+                onClick={() => void updateGeo()}
+                disabled={geoBusy || !running}
+                className="btn btn-primary h-7 px-2.5 text-[11.5px]"
+              >
+                {geoBusy ? (
+                  <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                ) : (
+                  <Database className="size-3" strokeWidth={2.2} />
+                )}
+                {t('geo.updateNow')}
+              </button>
+            }
           >
-            {toast.tone === 'ok' && <Check className="size-3.5" strokeWidth={2.6} />}
-            {toast.text}
+            <Row label={t('geo.autoUpdate')} hint={t('geo.autoUpdateDesc')}>
+              <Toggle
+                label={t('geo.autoUpdate')}
+                checked={draft.geoAutoUpdate}
+                onChange={(value) => patch({ geoAutoUpdate: value })}
+              />
+            </Row>
+            <Row label={t('geo.interval')} hint={t('geo.intervalDesc')}>
+              <TextField
+                ariaLabel={t('geo.interval')}
+                type="number"
+                value={String(draft.geoUpdateIntervalHours)}
+                onChange={(next) =>
+                  patch({ geoUpdateIntervalHours: Number.parseInt(next, 10) || 0 })
+                }
+              />
+            </Row>
+          </Section>
+
+          {settingsDirty && <p className="px-1 text-[10.5px] text-warning">{t('settings.dirty')}</p>}
+        </div>
+      )}
+
+      {/* ============================================================= backup */}
+      {tab === 'backup' && (
+        <div className="space-y-3">
+          <Section icon={Save} title={t('backup.title')} description={t('backup.desc')}>
+            <Row label={t('backup.export')} hint={t('backup.exportDesc')}>
+              <button
+                type="button"
+                onClick={() => void exportBackup()}
+                disabled={exporting}
+                className="btn btn-primary h-7 px-2.5 text-[11.5px]"
+              >
+                {exporting ? (
+                  <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                ) : (
+                  <Download className="size-3" strokeWidth={2.2} />
+                )}
+                {t('backup.export')}
+              </button>
+            </Row>
+            <Row label={t('backup.import')} hint={t('backup.importDesc')}>
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="application/json,.json"
+                  className="hidden"
+                  onChange={(event) => void handleImportFile(event.target.files?.[0] ?? null)}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={importing}
+                  className="btn btn-secondary h-7 px-2.5 text-[11.5px]"
+                >
+                  {importing ? (
+                    <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                  ) : (
+                    <Upload className="size-3" strokeWidth={2.2} />
+                  )}
+                  {t('backup.import')}
+                </button>
+              </div>
+            </Row>
+
+            <Row stack label={t('backup.summaryTitle')}>
+              {lastBackup ? (
+                <div className="grid w-full grid-cols-2 gap-1.5 sm:grid-cols-4">
+                  <SummaryTile
+                    label={t('backup.exportedAt')}
+                    value={formatDateTime(lastBackup.exportedAt)}
+                  />
+                  <SummaryTile
+                    label={t('backup.profileCount')}
+                    value={String(lastBackup.profileCount)}
+                  />
+                  <SummaryTile
+                    label={t('backup.appRuleCount')}
+                    value={String(lastBackup.appRuleCount)}
+                  />
+                  <SummaryTile
+                    label={t('backup.userRuleCount')}
+                    value={String(lastBackup.userRuleCount)}
+                  />
+                </div>
+              ) : (
+                <p className="w-full rounded-md border border-dashed border-border px-3 py-2 text-center text-[11px] text-muted-foreground">
+                  {t('backup.none')}
+                </p>
+              )}
+            </Row>
+          </Section>
+
+          <Section
+            icon={Cloud}
+            title={t('webdav.title')}
+            description={t('webdav.desc')}
+            action={
+              <button
+                type="button"
+                onClick={() => void saveWebdav()}
+                disabled={!webdavDirty || webdavSaving}
+                className="btn btn-primary h-7 px-2.5 text-[11.5px]"
+              >
+                {webdavSaving ? (
+                  <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                ) : (
+                  <Save className="size-3" strokeWidth={2.2} />
+                )}
+                {t('common.save')}
+              </button>
+            }
+          >
+            {webdavDraft && (
+              <>
+                <Row label={t('webdav.enable')} hint={t('webdav.enableDesc')}>
+                  <Toggle
+                    label={t('webdav.enable')}
+                    checked={webdavDraft.enabled}
+                    onChange={(value) => setWebdavDraft({ ...webdavDraft, enabled: value })}
+                  />
+                </Row>
+                <Row stack label={t('webdav.url')} hint={t('webdav.urlDesc')}>
+                  <TextField
+                    ariaLabel={t('webdav.url')}
+                    width="w-full"
+                    value={webdavDraft.url}
+                    onChange={(next) => setWebdavDraft({ ...webdavDraft, url: next })}
+                    placeholder="https://dav.example.com/remote.php/dav/files/user"
+                  />
+                </Row>
+                <Row label={t('webdav.username')}>
+                  <TextField
+                    ariaLabel={t('webdav.username')}
+                    width="w-40"
+                    mono={false}
+                    value={webdavDraft.username}
+                    onChange={(next) => setWebdavDraft({ ...webdavDraft, username: next })}
+                  />
+                </Row>
+                <Row label={t('webdav.password')} hint={t('webdav.passwordDesc')}>
+                  <div className="relative w-40">
+                    <input
+                      type={showDavPassword ? 'text' : 'password'}
+                      aria-label={t('webdav.password')}
+                      className="input h-7 w-full py-0 pr-7 font-mono text-[11.5px]"
+                      value={webdavDraft.password}
+                      onChange={(event) =>
+                        setWebdavDraft({ ...webdavDraft, password: event.target.value })
+                      }
+                      spellCheck={false}
+                    />
+                    <button
+                      type="button"
+                      aria-label={t('webdav.password')}
+                      onClick={() => setShowDavPassword((prev) => !prev)}
+                      className="absolute right-0.5 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground"
+                    >
+                      {showDavPassword ? (
+                        <EyeOff className="size-3.5" strokeWidth={2} />
+                      ) : (
+                        <Eye className="size-3.5" strokeWidth={2} />
+                      )}
+                    </button>
+                  </div>
+                </Row>
+                <Row label={t('webdav.remotePath')} hint={t('webdav.remotePathDesc')}>
+                  <TextField
+                    ariaLabel={t('webdav.remotePath')}
+                    width="w-56"
+                    value={webdavDraft.remotePath}
+                    onChange={(next) => setWebdavDraft({ ...webdavDraft, remotePath: next })}
+                    placeholder="clash-app-proxy-backup.json"
+                  />
+                </Row>
+
+                <Row stack label={t('webdav.title')}>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void webdavAction('backup')}
+                      disabled={webdavBusy !== null || !webdavDraft.enabled}
+                      className="btn btn-secondary h-7 px-2.5 text-[11.5px]"
+                    >
+                      {webdavBusy === 'backup' ? (
+                        <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                      ) : (
+                        <Upload className="size-3" strokeWidth={2.2} />
+                      )}
+                      {webdavBusy === 'backup' ? t('webdav.backupRunning') : t('webdav.backupNow')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void webdavAction('restore')}
+                      disabled={webdavBusy !== null || !webdavDraft.enabled}
+                      className="btn btn-secondary h-7 px-2.5 text-[11.5px]"
+                    >
+                      {webdavBusy === 'restore' ? (
+                        <Loader2 className="size-3 animate-spin" strokeWidth={2.4} />
+                      ) : (
+                        <Download className="size-3" strokeWidth={2.2} />
+                      )}
+                      {webdavBusy === 'restore' ? t('webdav.restoreRunning') : t('webdav.restore')}
+                    </button>
+                  </div>
+                </Row>
+              </>
+            )}
+          </Section>
+
+          <div className="flex items-start gap-2 rounded-md border border-border bg-secondary/40 px-3 py-2">
+            <CheckCircle2 className="mt-px size-3.5 shrink-0 text-success" strokeWidth={2} />
+            <p className="text-[10.5px] leading-snug text-muted-foreground">{t('backup.desc')}</p>
           </div>
-        )}
-      </div>
+
+          <div className="flex items-start gap-2 rounded-md border border-warning/30 bg-warning/[0.06] px-3 py-2">
+            <AlertCircle className="mt-px size-3.5 shrink-0 text-warning" strokeWidth={2} />
+            <p className="text-[10.5px] leading-snug text-muted-foreground">
+              {t('backup.confirmImport')}
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

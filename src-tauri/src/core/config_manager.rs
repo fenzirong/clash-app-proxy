@@ -8,6 +8,10 @@
 //!   settings.json          AppSettings          (camelCase JSON)
 //!   app_proxy.json         AppProxyConfig       (camelCase JSON)
 //!   profiles.json          Vec<ProfileItem>     (camelCase JSON, index + active flag)
+//!   user-rules.json        Vec<UserRule>        (camelCase JSON, 全局扩展规则)
+//!   dns-config.json        DnsConfig            (camelCase JSON, `dns:` form)
+//!   webdav.json            WebDavConfig         (camelCase JSON, backup target)
+//!   override.yaml          String               (全局覆写 YAML, deep-merged first)
 //!   runtime-config.yaml    generated merge output handed to `mihomo -f`
 //!   profiles/
 //!     <profile id>.yaml    the raw profile YAML (subscription or imported file)
@@ -31,7 +35,9 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_yaml::{Mapping, Value};
 
-use crate::models::{AppProxyConfig, AppSettings, ProfileItem};
+use crate::models::{
+    AppProxyConfig, AppSettings, DnsConfig, ProfileItem, UserRule, WebDavConfig,
+};
 
 /// Stable id of the seeded built-in profile.
 pub const DEFAULT_PROFILE_ID: &str = "profile-default";
@@ -149,6 +155,86 @@ pub fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// One numeric value out of a subscription header.
+///
+/// Tolerates surrounding quotes/whitespace and the occasional float form
+/// (`1.5e10`, `1234.0`) that some panels emit.
+fn parse_header_number(value: &str) -> Option<u64> {
+    let trimmed = value.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = trimmed.parse::<u64>() {
+        return Some(parsed);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value as u64)
+}
+
+/// Parse a `subscription-userinfo` HTTP header.
+///
+/// Wire format (Clash for Windows / Verge convention):
+///
+/// ```text
+/// upload=1234; download=5678; total=9999; expire=1830297600
+/// ```
+///
+/// Returns `(upload, download, total, expire)`. Parsing is deliberately tolerant:
+/// keys match case-insensitively, whitespace around keys/values is ignored,
+/// unknown keys are skipped, and one malformed field only loses itself instead of
+/// failing the whole header.
+///
+/// `expire` is `None` when the field is absent, `0`, or unparsable — `0` means
+/// "never expires" in the protocol, and `None` is how the model spells that.
+pub fn parse_subscription_userinfo(header: &str) -> (u64, u64, u64, Option<u64>) {
+    let mut upload = 0u64;
+    let mut download = 0u64;
+    let mut total = 0u64;
+    let mut expire: Option<u64> = None;
+
+    for pair in header.split(';') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+
+        let key = key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+
+        match key.as_str() {
+            "upload" => {
+                if let Some(parsed) = parse_header_number(value) {
+                    upload = parsed;
+                }
+            }
+            "download" => {
+                if let Some(parsed) = parse_header_number(value) {
+                    download = parsed;
+                }
+            }
+            "total" => {
+                if let Some(parsed) = parse_header_number(value) {
+                    total = parsed;
+                }
+            }
+            "expire" => {
+                if let Some(parsed) = parse_header_number(value) {
+                    if parsed > 0 {
+                        expire = Some(parsed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (upload, download, total, expire)
+}
+
 /* ------------------------------------------------------------------------- *
  * ConfigManager
  * ------------------------------------------------------------------------- */
@@ -200,6 +286,27 @@ impl ConfigManager {
         self.dir.join("runtime-config.yaml")
     }
 
+    /// Global user rules (`全局扩展规则`), merged above the profile's own rules.
+    pub fn user_rules_path(&self) -> PathBuf {
+        self.dir.join("user-rules.json")
+    }
+
+    /// Structured `dns:` form.
+    pub fn dns_config_path(&self) -> PathBuf {
+        self.dir.join("dns-config.json")
+    }
+
+    /// WebDAV backup target.
+    pub fn webdav_path(&self) -> PathBuf {
+        self.dir.join("webdav.json")
+    }
+
+    /// Global override document, deep-merged into the profile before the app's
+    /// own settings are applied.
+    pub fn override_path(&self) -> PathBuf {
+        self.dir.join("override.yaml")
+    }
+
     pub fn profile_path(&self, id: &str) -> PathBuf {
         self.profiles_dir().join(format!("{}.yaml", safe_id_or(id)))
     }
@@ -234,6 +341,51 @@ impl ConfigManager {
 
     pub fn save_app_proxy_config(&self, config: &AppProxyConfig) -> Result<(), String> {
         write_json(&self.app_proxy_path(), config)
+    }
+
+    /* ---------------------------- user rules ---------------------------- */
+
+    /// Load the global user rules. A missing/corrupt file means "no rules".
+    pub fn load_user_rules(&self) -> Vec<UserRule> {
+        read_json::<Vec<UserRule>>(&self.user_rules_path()).unwrap_or_default()
+    }
+
+    pub fn save_user_rules(&self, rules: &[UserRule]) -> Result<(), String> {
+        write_json(&self.user_rules_path(), &rules.to_vec())
+    }
+
+    /* ------------------------------- DNS -------------------------------- */
+
+    pub fn load_dns_config(&self) -> DnsConfig {
+        read_json::<DnsConfig>(&self.dns_config_path()).unwrap_or_default()
+    }
+
+    pub fn save_dns_config(&self, config: &DnsConfig) -> Result<(), String> {
+        write_json(&self.dns_config_path(), config)
+    }
+
+    /* ----------------------------- WebDAV ------------------------------- */
+
+    pub fn load_webdav_config(&self) -> WebDavConfig {
+        read_json::<WebDavConfig>(&self.webdav_path()).unwrap_or_default()
+    }
+
+    pub fn save_webdav_config(&self, config: &WebDavConfig) -> Result<(), String> {
+        write_json(&self.webdav_path(), config)
+    }
+
+    /* --------------------------- global override ------------------------ */
+
+    /// Read the global override document; empty when the user never wrote one.
+    pub fn read_override_yaml(&self) -> String {
+        std::fs::read_to_string(self.override_path()).unwrap_or_default()
+    }
+
+    /// Persist the override document verbatim (empty content clears it).
+    pub fn write_override_yaml(&self, content: &str) -> Result<(), String> {
+        self.ensure_dirs()?;
+        std::fs::write(self.override_path(), content)
+            .map_err(|err| format!("写入全局覆写失败({}): {err}", self.override_path().display()))
     }
 
     /* ------------------------------ profiles ----------------------------- */
@@ -298,6 +450,8 @@ impl ConfigManager {
             node_count,
             rule_count,
             active: true,
+            // Bundled profile carries no subscription quota metadata.
+            ..Default::default()
         };
         self.save_profiles(&[item])?;
         Ok(true)
@@ -315,6 +469,7 @@ impl ConfigManager {
             node_count,
             rule_count,
             active: true,
+            ..Default::default()
         };
         self.save_profiles(&[item])?;
         Ok(true)
@@ -591,6 +746,7 @@ mod tests {
                 node_count: 3,
                 rule_count: 5,
                 active: true,
+                ..Default::default()
             }])
             .expect("save index");
 
@@ -611,6 +767,7 @@ mod tests {
             node_count: 0,
             rule_count: 0,
             active,
+            ..Default::default()
         };
         manager
             .save_profiles(&[mk("a", true), mk("b", true), mk("c", false)])
@@ -698,5 +855,154 @@ rules:
         assert!(stamp.ends_with('Z'), "expected UTC marker: {stamp}");
         assert_eq!(stamp.len(), 24, "expected millisecond precision: {stamp}");
         assert!(chrono::DateTime::parse_from_rfc3339(&stamp).is_ok());
+    }
+
+    /* -------------------- Verge-parity persistence -------------------- */
+
+    #[test]
+    fn verge_parity_paths_live_under_the_data_dir() {
+        let manager = temp_manager("parity-paths");
+        for path in [
+            manager.user_rules_path(),
+            manager.dns_config_path(),
+            manager.webdav_path(),
+            manager.override_path(),
+        ] {
+            assert_eq!(path.parent(), Some(manager.data_dir()));
+        }
+        assert!(manager.user_rules_path().to_string_lossy().ends_with("user-rules.json"));
+        assert!(manager.dns_config_path().to_string_lossy().ends_with("dns-config.json"));
+        assert!(manager.webdav_path().to_string_lossy().ends_with("webdav.json"));
+        assert!(manager.override_path().to_string_lossy().ends_with("override.yaml"));
+    }
+
+    #[test]
+    fn user_rules_roundtrip_is_camel_case() {
+        let manager = temp_manager("user-rules");
+        assert!(manager.load_user_rules().is_empty());
+
+        let rules = vec![UserRule {
+            id: "rule-1a2b".to_string(),
+            rule_type: "DOMAIN-SUFFIX".to_string(),
+            payload: "example.com".to_string(),
+            target: "PROXY".to_string(),
+            enabled: true,
+            comment: Some("测试".to_string()),
+        }];
+        manager.save_user_rules(&rules).expect("save rules");
+
+        let loaded = manager.load_user_rules();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].rule_type, "DOMAIN-SUFFIX");
+        assert_eq!(loaded[0].target, "PROXY");
+        assert!(loaded[0].enabled);
+
+        let raw = std::fs::read_to_string(manager.user_rules_path()).expect("read rules");
+        // `write_json` pretty-prints, so the separator is `": "`.
+        assert!(raw.contains("\"ruleType\": \"DOMAIN-SUFFIX\""), "got {raw}");
+        assert!(raw.contains("\"payload\": \"example.com\""));
+    }
+
+    #[test]
+    fn dns_config_roundtrip_keeps_strings_and_flags() {
+        let manager = temp_manager("dns-config");
+        // Missing file -> documented defaults.
+        assert_eq!(manager.load_dns_config().enhanced_mode, "fake-ip");
+        assert!(manager.load_dns_config().enable);
+
+        let dns = DnsConfig {
+            enable: false,
+            enhanced_mode: "redir-host".to_string(),
+            prefer_h3: true,
+            nameserver: vec!["https://doh.pub/dns-query".to_string()],
+            ..DnsConfig::default()
+        };
+        manager.save_dns_config(&dns).expect("save dns");
+
+        let loaded = manager.load_dns_config();
+        assert!(!loaded.enable);
+        assert_eq!(loaded.enhanced_mode, "redir-host");
+        assert!(loaded.prefer_h3);
+        assert_eq!(loaded.nameserver.len(), 1);
+
+        let raw = std::fs::read_to_string(manager.dns_config_path()).expect("read dns");
+        assert!(raw.contains("\"enhancedMode\": \"redir-host\""), "got {raw}");
+    }
+
+    #[test]
+    fn webdav_config_roundtrip() {
+        let manager = temp_manager("webdav");
+        assert!(!manager.load_webdav_config().enabled);
+
+        let cfg = WebDavConfig {
+            enabled: true,
+            url: "https://dav.example.com/remote.php/dav/files/me".to_string(),
+            username: "user".to_string(),
+            password: "PLACEHOLDER-PASSWORD".to_string(),
+            remote_path: "clash-app-proxy-backup.json".to_string(),
+        };
+        manager.save_webdav_config(&cfg).expect("save webdav");
+
+        let loaded = manager.load_webdav_config();
+        assert!(loaded.enabled);
+        assert_eq!(loaded.url, cfg.url);
+        assert_eq!(loaded.username, "user");
+        assert_eq!(loaded.remote_path, "clash-app-proxy-backup.json");
+    }
+
+    #[test]
+    fn override_yaml_roundtrip_and_defaults_to_empty() {
+        let manager = temp_manager("override");
+        assert_eq!(manager.read_override_yaml(), "");
+
+        manager
+            .write_override_yaml("custom-key:\n  a: 1\n")
+            .expect("write override");
+        assert_eq!(manager.read_override_yaml(), "custom-key:\n  a: 1\n");
+
+        // Empty content clears the document instead of removing the file.
+        manager.write_override_yaml("").expect("clear override");
+        assert_eq!(manager.read_override_yaml(), "");
+    }
+
+    /* ------------------ subscription-userinfo parsing ------------------ */
+
+    #[test]
+    fn subscription_userinfo_parses_the_canonical_header() {
+        assert_eq!(
+            parse_subscription_userinfo(
+                "upload=1024; download=2048; total=107374182400; expire=1830297600"
+            ),
+            (1024, 2048, 107_374_182_400, Some(1_830_297_600))
+        );
+    }
+
+    #[test]
+    fn subscription_userinfo_is_case_and_whitespace_tolerant() {
+        assert_eq!(
+            parse_subscription_userinfo(" Upload = 10 ; DOWNLOAD=20 ;  Total =30;  Expire= 40 "),
+            (10, 20, 30, Some(40))
+        );
+    }
+
+    #[test]
+    fn subscription_userinfo_tolerates_partial_and_dirty_values() {
+        // Unknown keys, a missing `=` and a non-numeric value are all survivable.
+        assert_eq!(
+            parse_subscription_userinfo("upload=1; bogus; download=abc; total=99"),
+            (1, 0, 99, None)
+        );
+        // Quoted values (some proxies quote them).
+        assert_eq!(
+            parse_subscription_userinfo("upload=\"7\"; download='8'; total=9.0"),
+            (7, 8, 9, None)
+        );
+        // `expire=0` means "never", which the model spells `None`.
+        assert_eq!(
+            parse_subscription_userinfo("upload=0; download=0; total=0; expire=0"),
+            (0, 0, 0, None)
+        );
+        // Empty header.
+        assert_eq!(parse_subscription_userinfo(""), (0, 0, 0, None));
     }
 }

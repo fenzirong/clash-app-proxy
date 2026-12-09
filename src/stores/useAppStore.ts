@@ -25,6 +25,7 @@ import type {
   AppSettings,
   CoreStatus,
   DiscoveredApp,
+  MemorySnapshot,
   ProfileItem,
   ProxyGroup,
   ProxyMode,
@@ -46,6 +47,7 @@ export type TabKey =
   | 'rules'
   | 'connections'
   | 'logs'
+  | 'tools'
   | 'settings';
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'error';
@@ -73,13 +75,29 @@ export interface TrafficState {
 /** Cross-page change notification channel. */
 export const CLASH_STATE_EVENT = 'clash-state-changed';
 
+/**
+ * Rust → UI tray heartbeat. The tray menu toggles the core, the proxy mode and
+ * the system proxy without the window ever gaining focus, so the shell must
+ * re-sync from these events exactly like it does for `CLASH_STATE_EVENT`.
+ */
+export const TRAY_STATE_EVENT = 'tray-state-changed';
+
 /** Rolling window length for the dashboard chart. */
 export const MAX_TRAFFIC_SAMPLES = 40;
 
 /** Traffic sampling interval in ms. */
 const TRAFFIC_INTERVAL_MS = 1000;
 
+/** Connections are noticeably heavier than a traffic sample — poll them slower. */
+const CONNECTIONS_EVERY_TICKS = 3;
+
+/** `/memory` walks the Go heap; keep it to a lazy cadence. */
+const MEMORY_EVERY_TICKS = 6;
+
 const EMPTY_TRAFFIC: TrafficState = { up: 0, down: 0, upTotal: 0, downTotal: 0 };
+
+/** Placeholder until the controller reports its first `/memory` payload. */
+const EMPTY_MEMORY: MemorySnapshot = { inuse: 0, oslimit: 0 };
 
 /* ------------------------------------------------------------------------- *
  * Change notification
@@ -124,6 +142,12 @@ interface AppStore {
   /* ---- live traffic ---- */
   traffic: TrafficState;
   trafficHistory: TrafficPoint[];
+
+  /* ---- live telemetry (memory / connections) ---- */
+  /** Core Go-runtime memory, from `GET /memory`. */
+  memory: MemorySnapshot;
+  /** How many connections the core is holding right now. */
+  activeConnectionCount: number;
 
   /* ---- ui flags ---- */
   initializing: boolean;
@@ -171,6 +195,10 @@ interface AppStore {
   /* ---- actions: traffic ---- */
   pushTrafficSnapshot: (snapshot: TrafficSnapshot) => void;
   resetTraffic: () => void;
+
+  /* ---- actions: telemetry ---- */
+  /** Pull memory + active connection count once (also runs inside the poller). */
+  refreshTelemetry: () => Promise<void>;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -180,7 +208,10 @@ interface AppStore {
 let toastSeq = 0;
 let trafficTimer: ReturnType<typeof setInterval> | null = null;
 let trafficInFlight = false;
+let telemetryTick = 0;
 let listenerAttached = false;
+let trayListenerAttached = false;
+let trayUnlisten: (() => void) | null = null;
 let initPromise: Promise<void> | null = null;
 
 const isBrowser = typeof window !== 'undefined';
@@ -191,6 +222,7 @@ function startTrafficPolling(): void {
   const tick = async () => {
     if (trafficInFlight) return;
     trafficInFlight = true;
+    telemetryTick += 1;
     try {
       const snapshot = await api.mihomoGetTrafficSnapshot();
       useAppStore.getState().pushTrafficSnapshot(snapshot);
@@ -199,12 +231,52 @@ function startTrafficPolling(): void {
     } finally {
       trafficInFlight = false;
     }
+
+    // Telemetry rides the same 1 Hz heartbeat at a lower cadence, so the
+    // dashboard strip stays live without hammering the controller.
+    void pollTelemetry(telemetryTick % CONNECTIONS_EVERY_TICKS === 0, telemetryTick % MEMORY_EVERY_TICKS === 0);
   };
 
   trafficTimer = setInterval(() => void tick(), TRAFFIC_INTERVAL_MS);
   void tick();
 }
 
+/**
+ * Refresh the memory / connection counters.
+ * Each half is optional so the traffic poller can stagger them.
+ */
+async function pollTelemetry(withConnections: boolean, withMemory: boolean): Promise<void> {
+  const jobs: Array<Promise<void>> = [];
+
+  if (withConnections) {
+    jobs.push(
+      api
+        .mihomoGetConnections()
+        .then((payload) => {
+          const count = Array.isArray(payload?.connections) ? payload.connections.length : 0;
+          useAppStore.setState({ activeConnectionCount: count });
+        })
+        .catch(() => {
+          /* keep the previous reading on a single failed poll */
+        }),
+    );
+  }
+
+  if (withMemory) {
+    jobs.push(
+      api
+        .mihomoGetMemory()
+        .then((snapshot) => {
+          useAppStore.setState({ memory: snapshot });
+        })
+        .catch(() => {
+          /* keep the previous reading on a single failed poll */
+        }),
+    );
+  }
+
+  await Promise.all(jobs);
+}
 function stopTrafficPolling(): void {
   if (trafficTimer !== null) {
     clearInterval(trafficTimer);
@@ -220,6 +292,38 @@ function detachStateListener(): void {
 
 function handleStateChanged(): void {
   void useAppStore.getState().syncFromBackend();
+}
+
+/**
+ * Subscribe to the Rust tray channel.
+ *
+ * The Tauri API module is imported lazily so a plain browser preview (`pnpm dev`
+ * without `?mock`) never pulls in the IPC bridge, and the listener is only
+ * registered when we really run inside a Tauri webview.
+ */
+async function attachTrayListener(): Promise<void> {
+  if (!isBrowser || trayListenerAttached) return;
+  if (!api.isTauriRuntime()) return;
+
+  trayListenerAttached = true;
+  try {
+    const { listen } = await import('@tauri-apps/api/event');
+    trayUnlisten = await listen(TRAY_STATE_EVENT, () => {
+      // Tray toggles change core / settings state out-of-band: re-sync fully.
+      void useAppStore.getState().syncFromBackend();
+      void useAppStore.getState().refreshTelemetry();
+    });
+  } catch {
+    // Older shells may not expose the event plugin; the app still works.
+    trayListenerAttached = false;
+    trayUnlisten = null;
+  }
+}
+
+function detachTrayListener(): void {
+  trayUnlisten?.();
+  trayUnlisten = null;
+  trayListenerAttached = false;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -238,6 +342,9 @@ export const useAppStore = create<AppStore>()((set, get) => ({
 
   traffic: EMPTY_TRAFFIC,
   trafficHistory: [],
+
+  memory: EMPTY_MEMORY,
+  activeConnectionCount: 0,
 
   initializing: false,
   initialized: false,
@@ -271,9 +378,15 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         listenerAttached = true;
       }
 
+      // Tray toggles arrive on a separate Rust channel; attach lazily.
+      void attachTrayListener();
+
       set({ initializing: false, loading: false, initialized: true });
 
-      if (get().coreStatus?.running) startTrafficPolling();
+      if (get().coreStatus?.running) {
+        startTrafficPolling();
+        void get().refreshTelemetry();
+      }
     })();
 
     try {
@@ -286,6 +399,7 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   dispose: () => {
     stopTrafficPolling();
     detachStateListener();
+    detachTrayListener();
   },
 
   setActiveTab: (tab) => {
@@ -312,7 +426,11 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         startTrafficPolling();
       } else {
         stopTrafficPolling();
-        set({ traffic: { ...get().traffic, up: 0, down: 0 } });
+        set({
+          traffic: { ...get().traffic, up: 0, down: 0 },
+          memory: EMPTY_MEMORY,
+          activeConnectionCount: 0,
+        });
       }
       return status;
     } catch {
@@ -421,7 +539,12 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     try {
       const status = await api.stopCore();
       stopTrafficPolling();
-      set({ coreStatus: status, traffic: { ...get().traffic, up: 0, down: 0 } });
+      set({
+        coreStatus: status,
+        traffic: { ...get().traffic, up: 0, down: 0 },
+        memory: EMPTY_MEMORY,
+        activeConnectionCount: 0,
+      });
       get().showToast({ key: 'toast.coreStopped', tone: 'info' });
     } catch (error) {
       get().showToast({ text: describeError(error), tone: 'error' });
@@ -603,6 +726,16 @@ export const useAppStore = create<AppStore>()((set, get) => ({
   },
 
   resetTraffic: () => set({ traffic: EMPTY_TRAFFIC, trafficHistory: [] }),
+
+  /* -------------------------------------------------------------- telemetry */
+
+  refreshTelemetry: async () => {
+    if (!get().coreStatus?.running) {
+      set({ memory: EMPTY_MEMORY, activeConnectionCount: 0 });
+      return;
+    }
+    await pollTelemetry(true, true);
+  },
 }));
 
 /* ------------------------------------------------------------------------- *

@@ -1,6 +1,6 @@
 [package]
 name = "clash-app-proxy"
-version = "0.1.0"
+version = "0.2.0"
 description = "A modern cross-platform Clash GUI client with rule-mode per-app proxy routing"
 authors = ["Clash App Proxy contributors"]
 edition = "2021"
@@ -17,12 +17,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 tokio = { version = "1", features = ["full"] }
+# `json` for controller + WebDAV payloads, `rustls-tls` so Android builds do not
+# need a system OpenSSL cross-toolchain.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -30,10 +32,15 @@ directories = "5"
 thiserror = "2"
 log = "0.4"
 once_cell = "1"
+# WebDAV Basic Auth header + Base64 backup helpers.
+base64 = "0.22"
 
 # Desktop-only dependencies: `sysinfo` for process discovery, `rfd` for native
-# file dialogs. Neither is available on Android/iOS.
+# file dialogs, and the Tauri `tray-icon` feature that unlocks `TrayIconBuilder`.
+# None of them exist on Android/iOS, so the tray stack stays out of mobile builds
+# while desktop keeps the full feature set.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
 sysinfo = "0.32"
 rfd = "0.15"
 

@@ -357,7 +357,15 @@ export default function Profiles() {
       setConfirmId(null);
       setBusyId(profile.id);
       try {
-        await tauriApi.deleteProfile(profile.id);
+        const removed = await tauriApi.deleteProfile(profile.id);
+        if (removed !== true) {
+          // The backend refused (file locked, profile already gone, active
+          // profile protected). Never report a success that did not happen.
+          notify(`未能删除「${profile.name}」：配置文件仍被占用或不存在`, 'err');
+          window.dispatchEvent(new Event('clash-state-changed'));
+          await load(true);
+          return;
+        }
         window.dispatchEvent(new Event('clash-state-changed'));
         await load(true);
         notify(`已删除「${profile.name}」`);

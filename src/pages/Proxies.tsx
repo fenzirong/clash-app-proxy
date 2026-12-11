@@ -349,6 +349,27 @@ export default function Proxies() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
 
+  /* Cross-page changes (profile switch, AppProxy edits, tray actions) rebuild
+     the controller's proxy tree — reload so this list is never stale. */
+  useEffect(() => {
+    let timer: number | null = null;
+
+    const handler = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        void load(true);
+        if (tab === 'providers') void loadProviders(true);
+      }, 250);
+    };
+
+    window.addEventListener('clash-state-changed', handler);
+    return () => {
+      window.removeEventListener('clash-state-changed', handler);
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [load, loadProviders, tab]);
+
   const groups = useMemo<ProxyGroup[]>(() => {
     if (!proxies) return [];
     return Object.values(proxies).filter(
@@ -505,12 +526,24 @@ export default function Proxies() {
     setDelayUrl(next);
     setDelayDraft(next);
     setDelayOpen(false);
-    if (!settings) {
+
+    // Re-read before writing: the Settings page may have saved other fields
+    // since this tab mounted, and spreading a stale snapshot would silently
+    // roll those changes back.
+    let latest = settings;
+    try {
+      latest = await tauriApi.getSettings();
+    } catch {
+      // Fall back to the snapshot already in memory.
+    }
+
+    if (!latest) {
       notify('测速 URL 已更新（本次会话内生效）');
       return;
     }
+
     try {
-      const saved = await tauriApi.updateSettings({ ...settings, delayTestUrl: next });
+      const saved = await tauriApi.updateSettings({ ...latest, delayTestUrl: next });
       setSettings(saved);
       window.dispatchEvent(new Event('clash-state-changed'));
       notify('测速 URL 已保存');

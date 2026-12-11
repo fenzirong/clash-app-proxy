@@ -47,13 +47,84 @@ pub fn apply_system_proxy(enabled: bool, port: u16) -> Result<(), String> {
  * Windows
  * ------------------------------------------------------------------------- */
 
+/// WinINet's "the settings changed" broadcast (39).
+#[cfg(target_os = "windows")]
+const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+
+/// WinINet's "re-read the settings you cached" request (37).
+#[cfg(target_os = "windows")]
+const INTERNET_OPTION_REFRESH: u32 = 37;
+
+// `wininet.dll` is a system DLL, so declaring the single entry point we need is
+// cheaper (and avoids a `windows-sys` dependency) than binding the whole API.
+//
+// `h_internet == NULL` applies the call to every WinINet session in the process;
+// that is exactly what a global setting change needs. (`rustdoc` does not
+// document `extern` blocks, so this stays a plain comment.)
+#[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut core::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut core::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
 #[cfg(target_os = "windows")]
 mod windows {
     use super::{PROXY_HOST, WINDOWS_PROXY_OVERRIDE};
+    use core::ffi::c_void;
+    use core::ptr::null_mut;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
     use winreg::RegKey;
 
+    use super::{InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED};
+
     const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    /// Make every WinINet client notice the registry write immediately.
+    ///
+    /// Writing `ProxyEnable` / `ProxyServer` only changes what a *newly started*
+    /// process reads. Chrome, Edge, IE and every .NET/WinHTTP app keep their
+    /// settings cached inside `wininet.dll` per session and would keep using the
+    /// old proxy — or keep bypassing it — until restarted:
+    ///
+    /// * `INTERNET_OPTION_SETTINGS_CHANGED` (39) tells WinINet the registry was
+    ///   edited behind its back and invalidates that cache;
+    /// * `INTERNET_OPTION_REFRESH` (37) makes the live sessions re-read it.
+    ///
+    /// Both take `NULL` handles/payloads: no per-connection option, no buffer.
+    /// A zero return only means the WinINet session was already gone, which is
+    /// not a reason to fail the proxy switch, so it is logged at debug level.
+    fn notify_wininet() {
+        // SAFETY: both calls pass NULL for the HINTERNET handle and the option
+        // payload with a zero length; WinINet documents exactly that combination
+        // for these two options and dereferences neither pointer.
+        let (settings_changed, refreshed) = unsafe {
+            (
+                InternetSetOptionW(
+                    null_mut::<c_void>(),
+                    INTERNET_OPTION_SETTINGS_CHANGED,
+                    null_mut::<c_void>(),
+                    0,
+                ),
+                InternetSetOptionW(
+                    null_mut::<c_void>(),
+                    INTERNET_OPTION_REFRESH,
+                    null_mut::<c_void>(),
+                    0,
+                ),
+            )
+        };
+
+        if settings_changed == 0 && refreshed == 0 {
+            log::debug!("WinINet 代理刷新未生效（无活动 WinINet 会话）");
+        } else {
+            log::debug!("WinINet 代理设置已广播: changed={settings_changed}, refresh={refreshed}");
+        }
+    }
 
     pub fn apply(enabled: bool, port: u16) -> Result<(), String> {
         let key = RegKey::predef(HKEY_CURRENT_USER)
@@ -70,6 +141,12 @@ mod windows {
             key.set_value("ProxyOverride", &WINDOWS_PROXY_OVERRIDE.to_string())
                 .map_err(|err| format!("写入 ProxyOverride 失败: {err}"))?;
         }
+
+        // The handle must be closed before the broadcast: an open key with
+        // `KEY_SET_VALUE` keeps the hive pinned, and the refresh is supposed to
+        // observe the finished write.
+        drop(key);
+        notify_wininet();
 
         log::info!(
             "系统代理已{} (127.0.0.1:{port})",

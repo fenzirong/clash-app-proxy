@@ -1226,10 +1226,47 @@ impl AppState {
         self.config.data_dir().to_path_buf()
     }
 
+    /* ------------------------------ shutdown ---------------------------- */
+
+    /// Synchronous teardown for a process that is about to exit.
+    ///
+    /// Called from three places that must not `await`: the tray `quit` item, the
+    /// Tauri `RunEvent::Exit` handler and the `Drop` safety net. Both effects are
+    /// deliberately unstructured:
+    ///
+    /// * the child is always stopped — an orphan `mihomo` keeps the mixed and
+    ///   controller ports bound, which breaks the *next* launch;
+    /// * the OS proxy is cleared whenever *we* may have set it. The in-memory
+    ///   [`Self::system_proxy_active`] flag does not survive a crash, so the
+    ///   persisted `settings.system_proxy` intent is checked as well: after a
+    ///   crash plus restart the registry can still point at a port nothing is
+    ///   listening on, and every HTTP client on the machine would fail to connect.
+    pub fn shutdown_blocking(&self) {
+        if let Err(err) = self.mihomo.stop() {
+            log::warn!("退出时停止内核失败: {err}");
+        }
+
+        let settings = self.settings_snapshot();
+        if self.system_proxy_active.load(Ordering::SeqCst) || settings.system_proxy {
+            match sysproxy::apply_system_proxy(false, settings.mixed_port) {
+                Ok(()) => self.system_proxy_active.store(false, Ordering::SeqCst),
+                Err(err) => log::warn!("退出时停用系统代理失败: {err}"),
+            }
+        }
+    }
+
     /* ------------------------------- core ------------------------------- */
 
     pub async fn get_core_status(&self) -> CoreStatus {
         self.mihomo.status(&self.controller_url())
+    }
+
+    /// The core's own recent stdout/stderr lines, oldest first.
+    ///
+    /// Exposed so the diagnostics panel shows the real `mihomo` output instead of
+    /// a synthesised "核心未运行" placeholder.
+    pub fn get_core_logs(&self) -> Vec<String> {
+        self.mihomo.recent_output_lines()
     }
 
     pub async fn start_core(&self) -> Result<CoreStatus, String> {
@@ -1313,7 +1350,11 @@ impl AppState {
     pub async fn stop_core(&self) -> Result<CoreStatus, String> {
         self.mihomo.stop()?;
 
-        if self.system_proxy_active.load(Ordering::SeqCst) {
+        // Same reasoning as `set_system_proxy(false)`: the atomic flag is
+        // process memory, so "stop" must also honour the persisted intent,
+        // otherwise a crash (flag lost, `system_proxy: true` on disk) leaves the
+        // OS proxying into a port the freshly stopped core no longer listens on.
+        if self.system_proxy_active.load(Ordering::SeqCst) || self.settings_snapshot().system_proxy {
             let settings = self.settings_snapshot();
             if let Err(err) = self.apply_system_proxy_internal(false, settings.mixed_port) {
                 log::warn!("停用系统代理失败: {err}");
@@ -1378,16 +1419,15 @@ impl AppState {
     pub async fn set_system_proxy(&self, enabled: bool) -> Result<bool, String> {
         let mut settings = self.settings_snapshot();
 
-        if !enabled && !self.system_proxy_active.load(Ordering::SeqCst) {
-            // Nothing was applied by us: just persist the user's intent.
-            if settings.system_proxy {
-                settings.system_proxy = false;
-                self.config.save_settings(&settings)?;
-                *lock(&self.settings) = settings;
-            }
-            return Ok(false);
-        }
-
+        // Always write the OS state, including on disable.
+        //
+        // The old code skipped the call when `system_proxy_active` was false,
+        // which is precisely the post-crash situation: the flag lives in memory
+        // only, so a crash left the registry pointing at a dead port while this
+        // process believed it had never touched it — and "关闭系统代理" did
+        // nothing. Writing `ProxyEnable=0` unconditionally is cheap and is the
+        // only way to guarantee the machine is not left proxying into a closed
+        // socket.
         self.apply_system_proxy_internal(enabled, settings.mixed_port)?;
 
         if settings.system_proxy != enabled {

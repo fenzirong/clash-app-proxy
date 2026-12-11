@@ -564,6 +564,20 @@ impl Default for MihomoManager {
     }
 }
 
+/// Safety net: a dropped manager never leaves an orphan `mihomo` behind.
+///
+/// [`super::AppState::shutdown_blocking`] and the tray quit path stop the child
+/// explicitly, but a panic while unwinding, a future that drops the state, or a
+/// teardown path that never ran the explicit stop would otherwise leave the core
+/// running forever — holding the mixed port and the controller port, so the next
+/// launch can never bind them. `stop()` is idempotent (an empty child slot is
+/// `Ok`), so running it twice is harmless.
+impl Drop for MihomoManager {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
 /* ------------------------------------------------------------------------- *
  * Discovery helpers
  * ------------------------------------------------------------------------- */

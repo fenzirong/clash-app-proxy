@@ -1,7 +1,7 @@
 {
   "name": "clash-app-proxy",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "A modern cross-platform Clash GUI client with rule-mode per-app proxy routing",
   "type": "module",
   "scripts": {

@@ -35,6 +35,10 @@ import type { LogEntry } from '../types/clash';
 const MAX_ENTRIES = 800;
 const CONNECTION_POLL_MS = 2000;
 const CORE_POLL_MS = 5000;
+/** `get_core_logs` is a cheap tail read, so it rides the 2 s cadence too. */
+const CORE_LOG_POLL_MS = 2000;
+/** Bound the dedupe set so a long-running session cannot leak memory. */
+const MAX_SEEN_LINES = 4000;
 
 type CanonicalLevel = 'debug' | 'info' | 'warning' | 'error';
 type LevelFilter = 'all' | CanonicalLevel;
@@ -53,6 +57,70 @@ function normalizeLevel(level: string | undefined): CanonicalLevel {
   if (value.startsWith('err') || value === 'fatal') return 'error';
   if (value.startsWith('deb') || value === 'trace') return 'debug';
   return 'info';
+}
+
+/**
+ * Read `key="value"` or `key=value` out of a `logfmt`-style line.
+ * Returns `null` when the key is absent.
+ */
+function extractField(line: string, key: string): string | null {
+  const quoted = new RegExp(`(?:^|\\s)${key}="([^"]*)"`).exec(line);
+  if (quoted) return quoted[1];
+  const bare = new RegExp(`(?:^|\\s)${key}=(\\S+)`).exec(line);
+  return bare ? bare[1] : null;
+}
+
+/**
+ * Parse one raw core log line into a level + message pair.
+ *
+ * Understands all three shapes the core can hand us:
+ *   1. JSON    — `{"type":"info","payload":"..."}` (Mihomo's `/logs` SSE).
+ *   2. logfmt  — `time="17:22:01" level=info msg="[TCP] ... using PROXY"`.
+ *   3. plain   — anything else, kept verbatim.
+ */
+function parseCoreLine(raw: string): { level: CanonicalLevel; message: string } | null {
+  const line = raw.trim();
+  if (!line) return null;
+
+  if (line.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(line) as {
+        type?: unknown;
+        level?: unknown;
+        payload?: unknown;
+        message?: unknown;
+        msg?: unknown;
+      };
+      const body =
+        typeof parsed.payload === 'string'
+          ? parsed.payload
+          : typeof parsed.message === 'string'
+            ? parsed.message
+            : typeof parsed.msg === 'string'
+              ? parsed.msg
+              : '';
+      if (!body.trim()) return null;
+      return {
+        level: normalizeLevel(
+          typeof parsed.type === 'string'
+            ? parsed.type
+            : typeof parsed.level === 'string'
+              ? parsed.level
+              : 'info',
+        ),
+        message: body,
+      };
+    } catch {
+      // Not JSON after all — fall through to the logfmt path.
+    }
+  }
+
+  const level = extractField(line, 'level') ?? extractField(line, 'lvl');
+  const message = extractField(line, 'msg') ?? extractField(line, 'message');
+
+  if (!message) return { level: normalizeLevel(level ?? 'info'), message: line };
+
+  return { level: normalizeLevel(level ?? 'info'), message };
 }
 
 function formatClock(iso: string): string {
@@ -110,6 +178,7 @@ export default function Logs() {
   const sequence = useRef(0);
   const streamPaused = useRef(false);
   const seenConnections = useRef<Set<string>>(new Set());
+  const seenCoreLines = useRef<Set<string>>(new Set());
   const coreRunning = useRef<boolean | null>(null);
 
   useEffect(() => {
@@ -289,6 +358,60 @@ export default function Logs() {
     };
   }, [makeEntry, push]);
 
+  /* ---- source 4: the core's own log stream ----------------------------- *
+   * `get_core_logs` tails whatever the core wrote to its log file / stdout.
+   * Lines are parsed into level + message, deduplicated against everything we
+   * already displayed, and appended alongside the connection/status events.
+   * ---------------------------------------------------------------------- */
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const poll = async () => {
+      // Paused means paused: don't even burn the IPC round-trip.
+      if (streamPaused.current) return;
+
+      try {
+        const lines = await tauriApi.getCoreLogs();
+        if (cancelled || !Array.isArray(lines)) return;
+
+        const fresh: LogEntry[] = [];
+
+        for (const raw of lines) {
+          if (typeof raw !== 'string') continue;
+          const parsed = parseCoreLine(raw);
+          if (!parsed || !parsed.message.trim()) continue;
+
+          // Fingerprint on level + message: the core re-emits its tail on every
+          // read, and the leading `time=` stamp changes per line.
+          const fingerprint = `${parsed.level}\u0000${parsed.message}`;
+          if (seenCoreLines.current.has(fingerprint)) continue;
+
+          if (seenCoreLines.current.size >= MAX_SEEN_LINES) {
+            // Drop the oldest half rather than clearing outright, so recent
+            // duplicates stay suppressed.
+            const keep = [...seenCoreLines.current].slice(-Math.floor(MAX_SEEN_LINES / 2));
+            seenCoreLines.current = new Set(keep);
+          }
+          seenCoreLines.current.add(fingerprint);
+
+          fresh.push(makeEntry(parsed.level, parsed.message, 'mihomo'));
+        }
+
+        push(fresh);
+      } catch {
+        // The core may be restarting; the next tick retries silently.
+      }
+    };
+
+    void poll();
+    const timer = window.setInterval(() => void poll(), CORE_LOG_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [makeEntry, push]);
+
   /* ---- derived --------------------------------------------------------- */
 
   const normalized = useMemo(
@@ -331,6 +454,7 @@ export default function Logs() {
   const clear = useCallback(() => {
     setLogs([]);
     seenConnections.current.clear();
+    seenCoreLines.current.clear();
   }, []);
 
   /* ---- render ---------------------------------------------------------- */

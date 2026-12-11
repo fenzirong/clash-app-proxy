@@ -173,3 +173,19 @@ pub async fn mihomo_get_memory(state: State<'_, AppState>) -> Result<serde_json:
     let payload = state.mihomo_get_memory().await?;
     serde_json::to_value(payload).map_err(|err| format!("序列化内存快照失败: {err}"))
 }
+
+/* ------------------------------------------------------------------------- *
+ * Core logs
+ * ------------------------------------------------------------------------- */
+
+/// The core's own recent stdout/stderr lines, oldest first.
+///
+/// Sourced from the in-memory ring buffer that the child's output readers fill,
+/// so the diagnostics panel shows what `mihomo` actually printed — startup
+/// errors, rule parse failures, `proxy [PROXY] not found` — instead of a
+/// synthesised "核心未运行" placeholder. An empty list means nothing was captured
+/// yet (fresh start, or mobile where no desktop child exists), never an error.
+#[tauri::command]
+pub fn get_core_logs(state: State<'_, AppState>) -> Vec<String> {
+    state.get_core_logs()
+}

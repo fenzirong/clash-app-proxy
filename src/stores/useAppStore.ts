@@ -82,6 +82,23 @@ export const CLASH_STATE_EVENT = 'clash-state-changed';
  */
 export const TRAY_STATE_EVENT = 'tray-state-changed';
 
+/**
+ * Payload the Rust tray emits with `TRAY_STATE_EVENT`.
+ *
+ * `ok === false` means the tray action failed and `message` carries the
+ * user-facing reason; `ok` omitted (or true) with a `message` is a plain
+ * informational notice (e.g. "已开启系统代理").
+ */
+export interface TrayStatePayload {
+  /** Which tray menu item fired, e.g. "toggle-core" / "set-mode". */
+  action?: string;
+  /** `false` marks a failure; anything else is a success / notice. */
+  ok?: boolean;
+  /** Human-readable, already-localized text from the Rust side. */
+  message?: string;
+}
+
+
 /** Rolling window length for the dashboard chart. */
 export const MAX_TRAFFIC_SAMPLES = 40;
 
@@ -308,10 +325,29 @@ async function attachTrayListener(): Promise<void> {
   trayListenerAttached = true;
   try {
     const { listen } = await import('@tauri-apps/api/event');
-    trayUnlisten = await listen(TRAY_STATE_EVENT, () => {
+    trayUnlisten = await listen(TRAY_STATE_EVENT, (event) => {
+      const payload = (event?.payload ?? {}) as TrayStatePayload;
+      const state = useAppStore.getState();
+
+      // The tray drives the core, proxy mode and system proxy without focus
+      // ever landing on the window, so it must also explain what happened:
+      // a failed tray action was previously completely silent.
+      if (payload.ok === false) {
+        state.showToast({
+          text:
+            payload.message ??
+            `托盘操作失败${payload.action ? `（${payload.action}）` : ''}`,
+          tone: 'error',
+        });
+      } else if (payload.message) {
+        state.showToast({ text: payload.message, tone: 'info' });
+      }
+
       // Tray toggles change core / settings state out-of-band: re-sync fully.
-      void useAppStore.getState().syncFromBackend();
-      void useAppStore.getState().refreshTelemetry();
+      // syncFromBackend already re-reads core status, settings, the per-app
+      // config, profiles and the proxy groups.
+      void state.syncFromBackend();
+      void state.refreshTelemetry();
     });
   } catch {
     // Older shells may not expose the event plugin; the app still works.
@@ -510,6 +546,11 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         get().refreshSettings(),
         get().refreshAppProxyConfig(),
         get().refreshProfiles(),
+        // The active profile decides which proxy groups the controller reports.
+        // Without this, switching subscriptions left AppProxy/Proxies listing
+        // the previous profile's groups (a stale "PROXY" instead of e.g.
+        // "🚀 节点选择").
+        get().refreshProxyGroups(),
       ]);
     } finally {
       set({ loading: false });
@@ -526,8 +567,17 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       set({ coreStatus: status });
       startTrafficPolling();
       get().showToast({ key: 'toast.coreStarted', tone: 'success' });
+      void get().refreshProxyGroups();
     } catch (error) {
       get().showToast({ text: describeError(error), tone: 'error' });
+      // Re-read the status so `coreStatus.lastError` lands immediately and the
+      // persistent red banner in Dashboard / Settings explains the failure.
+      api
+        .getCoreStatus()
+        .then((status) => set({ coreStatus: status }))
+        .catch(() => {
+          /* the banner keeps its previous message */
+        });
     } finally {
       set({ coreBusy: null });
     }
@@ -561,8 +611,18 @@ export const useAppStore = create<AppStore>()((set, get) => ({
       set({ coreStatus: status });
       startTrafficPolling();
       get().showToast({ key: 'toast.coreRestarted', tone: 'success' });
+      // A restart reloads the active profile, so the group set may be new.
+      void get().refreshProxyGroups();
     } catch (error) {
       get().showToast({ text: describeError(error), tone: 'error' });
+      // Refresh immediately so the persistent banner shows this failure
+      // instead of the previous, unrelated one.
+      api
+        .getCoreStatus()
+        .then((status) => set({ coreStatus: status }))
+        .catch(() => {
+          /* keep the previous status on a failed re-read */
+        });
     } finally {
       set({ coreBusy: null });
     }

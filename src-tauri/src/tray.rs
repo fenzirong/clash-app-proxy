@@ -97,6 +97,19 @@ impl TrayStateEvent {
             message: Some(message),
         }
     }
+
+    /// Broadcast for the boot-time `auto_start_core` flow in `lib.rs`.
+    ///
+    /// Public because the automatic start happens in the setup hook, which lives
+    /// outside this module; the frontend reacts to the same `action` string the
+    /// menu handlers produce, so its existing refetch path keeps working.
+    pub fn boot(ok: bool, message: Option<String>) -> Self {
+        Self {
+            action: "auto_start_core",
+            ok,
+            message,
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -239,9 +252,28 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
         }
         MENU_TOGGLE_SYSPROXY => toggle_system_proxy(app),
         MENU_RESTART_CORE => restart_core(app),
-        MENU_QUIT => app.exit(0),
+        MENU_QUIT => quit(app),
         other => log::debug!("未处理的托盘菜单项: {other}"),
     }
+}
+
+/// Quit: tear the backend down synchronously, then exit.
+///
+/// `app.exit(0)` tears the process down without giving `AppState` a chance to
+/// run, which used to leave two things behind:
+///
+/// * an orphan `mihomo` child, still holding the mixed port and the controller
+///   port — the next launch could not bind either;
+/// * the WinINet/GNOME proxy pointing at that now-dead port, which makes every
+///   browser on the machine fail until the user clears it by hand.
+///
+/// [`AppState::shutdown_blocking`] is sync and cheap (one `kill` + one registry /
+/// `gsettings` write); it must run *before* `exit`, because after `exit` the async
+/// runtime may already be shutting down.
+fn quit(app: &AppHandle) {
+    app.state::<AppState>().shutdown_blocking();
+    log::info!("托盘退出：内核与系统代理已清理");
+    app.exit(0);
 }
 
 /// Show, un-minimise and focus the main window.

@@ -1340,11 +1340,106 @@ export function mihomoTestDelay(name: string, url?: string, timeoutMs?: number):
   });
 }
 
-export function mihomoGetRules(): Promise<ClashRule[]> {
-  return bridge('mihomo_get_rules', {}, async () => {
-    await sleep(MOCK_LATENCY_MS);
-    return clone(state.rules);
+/* ---- payload normalizers ------------------------------------------------ *
+ * The Rust side is free to hand back either the raw Mihomo document
+ * (`{ rules: [...] }`) or the already-unwrapped array. Every consumer expects
+ * `ClashRule[]`, so normalize here — once — instead of letting a missing
+ * `.map` crash the Rules page into a white screen.
+ * ------------------------------------------------------------------------- */
+
+type LooseObject = Record<string, unknown>;
+
+const isRecord = (value: unknown): value is LooseObject =>
+  typeof value === 'object' && value !== null;
+
+/** Coerce a JSON number / numeric string into a finite number. */
+function asNumber(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+/** First key in `keys` that actually exists on `source`, coerced to a number. */
+function pickNumber(source: LooseObject, keys: string[]): number {
+  for (const key of keys) {
+    if (key in source) return asNumber(source[key]);
+  }
+  return 0;
+}
+
+function pickString(source: LooseObject, keys: string[], fallback = ''): string {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return fallback;
+}
+
+/**
+ * Normalize `mihomo_get_rules` into `ClashRule[]`.
+ *
+ * Accepts `[...]`, `{ rules: [...] }`, `{ Rules: [...] }`, arrays of
+ * `"TYPE,PAYLOAD,PROXY"` strings, and objects using Mihomo's capitalized
+ * field names (`Type` / `Payload` / `Proxy`). Always returns an array.
+ */
+export function normalizeClashRules(raw: unknown): ClashRule[] {
+  let source: unknown[] = [];
+
+  if (Array.isArray(raw)) {
+    source = raw;
+  } else if (isRecord(raw)) {
+    const candidate = raw.rules ?? raw.Rules ?? raw.rule ?? raw.data;
+    if (Array.isArray(candidate)) source = candidate;
+  }
+
+  const rules: ClashRule[] = [];
+
+  source.forEach((entry, position) => {
+    if (typeof entry === 'string') {
+      // Tolerate plain "DOMAIN-SUFFIX,google.com,PROXY" lines.
+      const [type = '', payload = '', proxy = ''] = entry.split(',');
+      if (!type.trim() && !payload.trim()) return;
+      rules.push({
+        type: type.trim(),
+        payload: payload.trim(),
+        proxy: proxy.trim(),
+        index: rules.length,
+      });
+      return;
+    }
+
+    if (!isRecord(entry)) return;
+
+    const rule: ClashRule = {
+      type: pickString(entry, ['type', 'Type'], 'MATCH'),
+      payload: pickString(entry, ['payload', 'Payload']),
+      proxy: pickString(entry, ['proxy', 'Proxy', 'target', 'Target']),
+      index: typeof entry.index === 'number' ? entry.index : position,
+    };
+
+    const size = entry.size ?? entry.Size;
+    if (typeof size === 'number' && Number.isFinite(size)) rule.size = size;
+
+    rules.push(rule);
   });
+
+  // Fill any gap so the table never renders a blank index column.
+  rules.forEach((rule, position) => {
+    if (typeof rule.index !== 'number' || !Number.isFinite(rule.index)) rule.index = position;
+  });
+
+  return rules;
+}
+
+export function mihomoGetRules(): Promise<ClashRule[]> {
+  return bridge<unknown>('mihomo_get_rules', {}, async () => {
+    await sleep(MOCK_LATENCY_MS);
+    // The mock mirrors the Rust envelope, so both paths exercise the normalizer.
+    return { rules: clone(state.rules) };
+  }).then((raw) => normalizeClashRules(raw));
 }
 
 export function mihomoGetConnections(): Promise<ConnectionsPayload> {
@@ -1383,14 +1478,198 @@ export function mihomoGetTrafficSnapshot(): Promise<TrafficSnapshot> {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Core logs
+ * ------------------------------------------------------------------------- */
+
+/** Rotating cursor so each poll hands back a fresh, realistic batch. */
+let coreLogTick = 0;
+
+const CORE_LOG_HOSTS = [
+  'www.google.com',
+  'api.github.com',
+  'cdn.jsdelivr.net',
+  'gateway.icloud.com',
+  'www.youtube.com',
+  'registry.npmjs.org',
+];
+
+/**
+ * Realistic Mihomo log lines. The shape mirrors what the core prints with
+ * `log-level: info` — `time="..." level=... msg="..."` — plus the rule-match
+ * lines the Logs page parses back into `LogEntry` items.
+ */
+function mockCoreLogLines(): string[] {
+  const stamp = new Date().toISOString().slice(11, 23);
+  const tick = coreLogTick;
+  coreLogTick += 1;
+
+  if (!state.coreRunning) {
+    return [`time="${stamp}" level=warning msg="[Core] mihomo is not running - no log stream"`];
+  }
+
+  const groupNames = Object.keys(state.groups).filter(
+    (name) => (state.groups[name]?.all?.length ?? 0) > 0,
+  );
+  const groupName = groupNames[tick % Math.max(groupNames.length, 1)] ?? '🚀 节点选择';
+  const nodeName = NODE_NAMES[tick % Math.max(NODE_NAMES.length, 1)] ?? '🇯🇵 日本 01';
+  const host = CORE_LOG_HOSTS[tick % CORE_LOG_HOSTS.length];
+  const suffix = host.split('.').slice(-2).join('.');
+  const sourcePort = 49152 + ((tick * 37) % 15000);
+  const fakeIp = `198.18.${(tick % 200) + 1}.${(tick % 250) + 2}`;
+
+  return [
+    `time="${stamp}" level=info msg="[TCP] 192.168.1.7:${sourcePort} --> ${host}:443 match DomainSuffix(${suffix}) using ${groupName}[${nodeName}]"`,
+    `time="${stamp}" level=debug msg="[DNS] ${host} --> ${fakeIp} (fake-ip)"`,
+    `time="${stamp}" level=info msg="[UDP] 192.168.1.7:${sourcePort + 1} --> 1.1.1.1:53 match Match using DIRECT"`,
+    `time="${stamp}" level=info msg="[TCP] 192.168.1.7:${sourcePort + 2} --> api.telegram.org:443 match DomainKeyword(telegram) using PROXY[${nodeName}]"`,
+    `time="${stamp}" level=info msg="[API] GET http://127.0.0.1:${state.settings.controllerPort}/traffic 200"`,
+  ];
+}
+
+/**
+ * Tail the core's log stream.
+ *
+ * Returns raw log lines (newest last). A rejected promise means the backend
+ * could not reach the core; the caller keeps its previous buffer in that case.
+ */
+export function getCoreLogs(): Promise<string[]> {
+  return bridge<string[] | { logs?: unknown }>('get_core_logs', {}, async () => {
+    await sleep(60);
+    return mockCoreLogLines();
+  }).then((raw) => {
+    const list = Array.isArray(raw)
+      ? raw
+      : isRecord(raw) && Array.isArray(raw.logs)
+        ? (raw.logs as unknown[])
+        : [];
+
+    return list
+      .map((line) => {
+        if (typeof line === 'string') return line;
+        if (isRecord(line)) return pickString(line, ['message', 'msg', 'payload']);
+        return '';
+      })
+      .filter((line) => line.trim() !== '');
+  });
+}
+
+/* ------------------------------------------------------------------------- *
  * Mihomo: proxy / rule providers, fake-IP cache, geo data, memory
  * ------------------------------------------------------------------------- */
 
+/**
+ * Normalize one provider's `subscriptionInfo`.
+ *
+ * Mihomo reports the raw `subscription-userinfo` header as capitalized keys
+ * (`Upload` / `Download` / `Total` / `Expire`) under `SubscriptionInfo`, while
+ * our own Rust mirror writes the lowercase shape. Accept both, plus the
+ * hyphenated header form, and treat all-zero as "no subscription info".
+ */
+function normalizeSubscriptionInfo(
+  provider: LooseObject,
+): ProxyProvider['subscriptionInfo'] | undefined {
+  const nested =
+    provider.subscriptionInfo ??
+    provider.SubscriptionInfo ??
+    provider['subscription-userinfo'] ??
+    provider['subscriptionUserinfo'];
+
+  const source = isRecord(nested) ? nested : provider;
+
+  const upload = pickNumber(source, ['upload', 'Upload']);
+  const download = pickNumber(source, ['download', 'Download']);
+  const total = pickNumber(source, ['total', 'Total']);
+  const expire = pickNumber(source, ['expire', 'Expire']);
+
+  if (upload === 0 && download === 0 && total === 0 && expire === 0) return undefined;
+
+  return { upload, download, total, expire };
+}
+
+function normalizeProviderNode(raw: unknown): ProxyNode | null {
+  if (!isRecord(raw)) return null;
+  const name = pickString(raw, ['name', 'Name']);
+  if (!name) return null;
+  const node: ProxyNode = { name, type: pickString(raw, ['type', 'Type'], 'Unknown') };
+  const server = raw.server ?? raw.Server;
+  if (typeof server === 'string') node.server = server;
+  const port = raw.port ?? raw.Port;
+  if (typeof port === 'number') node.port = port;
+  const delay = raw.delay ?? raw.Delay;
+  if (typeof delay === 'number') node.delay = delay;
+  const alive = raw.alive ?? raw.Alive;
+  if (typeof alive === 'boolean') node.alive = alive;
+  return node;
+}
+
+function normalizeProviderEntry(name: string, raw: unknown): ProxyProvider | null {
+  if (!isRecord(raw)) return null;
+
+  const proxies = Array.isArray(raw.proxies)
+    ? raw.proxies
+    : Array.isArray(raw.Proxies)
+      ? (raw.Proxies as unknown[])
+      : [];
+  const members = proxies
+    .map((entry) => normalizeProviderNode(entry))
+    .filter((entry): entry is ProxyNode => entry !== null);
+
+  return {
+    name: pickString(raw, ['name', 'Name'], name),
+    type: pickString(raw, ['type', 'Type'], 'Proxy'),
+    vehicleType: pickString(raw, ['vehicleType', 'VehicleType', 'vehicle_type'], 'HTTP'),
+    proxies: members,
+    updatedAt: pickString(raw, ['updatedAt', 'UpdatedAt', 'updated_at'], isoNow()),
+    subscriptionInfo: normalizeSubscriptionInfo(raw),
+  };
+}
+
+/**
+ * Normalize `mihomo_get_proxy_providers` into `ProxyProvidersPayload`.
+ *
+ * Accepts `{ providers: {...} }`, `{ Providers: {...} }`, an array of provider
+ * objects, or a flat `{ name: provider }` map. Always returns a `providers`
+ * record, and always a lower-case `subscriptionInfo`.
+ */
+export function normalizeProxyProviders(raw: unknown): ProxyProvidersPayload {
+  const container = isRecord(raw) ? raw : {};
+  const nested =
+    container.providers ?? container.Providers ?? container['proxy-providers'] ?? container.proxies;
+
+  const providers: Record<string, ProxyProvider> = {};
+
+  const absorb = (entries: LooseObject): void => {
+    for (const [key, value] of Object.entries(entries)) {
+      const entry = normalizeProviderEntry(key, value);
+      if (!entry) continue;
+      // A flat map may also carry sibling keys (`msg`, `revision`); a real
+      // provider always has a member list or a vehicle type.
+      const looksLikeProvider = isRecord(value) && ('proxies' in value || 'Proxies' in value || 'vehicleType' in value || 'VehicleType' in value);
+      if (!looksLikeProvider && nested === undefined) continue;
+      providers[entry.name || key] = entry;
+    }
+  };
+
+  if (Array.isArray(nested)) {
+    for (const item of nested) {
+      if (!isRecord(item)) continue;
+      const entry = normalizeProviderEntry(pickString(item, ['name', 'Name']), item);
+      if (entry) providers[entry.name] = entry;
+    }
+  } else if (isRecord(nested)) {
+    absorb(nested);
+  } else {
+    absorb(container);
+  }
+
+  return { providers };
+}
+
 export function mihomoGetProxyProviders(): Promise<ProxyProvidersPayload> {
-  return bridge('mihomo_get_proxy_providers', {}, async () => {
+  return bridge<unknown>('mihomo_get_proxy_providers', {}, async () => {
     await sleep(180);
     return { providers: clone(state.proxyProviders) };
-  });
+  }).then((raw) => normalizeProxyProviders(raw));
 }
 
 /** `PUT /providers/proxies/{name}` — re-fetch the provider's subscription. */
@@ -1666,6 +1945,7 @@ export const tauriApi = {
   startCore,
   stopCore,
   restartCore,
+  getCoreLogs,
 
   getSettings,
   updateSettings,

@@ -224,10 +224,12 @@ export default function Rules() {
     if (!silent) setLoading(true);
     try {
       const list = await tauriApi.mihomoGetRules();
-      setRules(list);
+      // Defence in depth: a malformed backend payload must never reach render.
+      setRules(Array.isArray(list) ? list : []);
       setError(null);
     } catch (err) {
       setError(errorText(err));
+      setRules((prev) => prev ?? []);
     } finally {
       if (!silent) setLoading(false);
     }
@@ -276,6 +278,38 @@ export default function Rules() {
     void loadProviders(providers !== null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab]);
+
+  /* ---- cross-page sync -------------------------------------------------- *
+   * AppProxy edits, user-rule saves and profile switches all rebuild the
+   * runtime rule list. Without this listener the tab silently kept a stale
+   * snapshot until the user navigated away and back.
+   * ---------------------------------------------------------------------- */
+
+  const reloadTimer = useRef<number | null>(null);
+  const userRulesDirty = useRef(false);
+  userRulesDirty.current = userDirty;
+
+  useEffect(() => {
+    const handler = () => {
+      if (reloadTimer.current) window.clearTimeout(reloadTimer.current);
+      reloadTimer.current = window.setTimeout(() => {
+        reloadTimer.current = null;
+        void load(true);
+        // Never clobber an in-progress local draft of the user rule list.
+        if (tab === 'user' && !userRulesDirty.current) void loadUserRules();
+        if (tab === 'providers') void loadProviders(true);
+      }, 250);
+    };
+
+    window.addEventListener('clash-state-changed', handler);
+    return () => {
+      window.removeEventListener('clash-state-changed', handler);
+      if (reloadTimer.current) {
+        window.clearTimeout(reloadTimer.current);
+        reloadTimer.current = null;
+      }
+    };
+  }, [load, loadProviders, loadUserRules, tab]);
 
   /* ---- derived --------------------------------------------------------- */
 

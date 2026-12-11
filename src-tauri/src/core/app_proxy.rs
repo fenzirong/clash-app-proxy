@@ -558,14 +558,23 @@ fn apply_rules(
         Some(other) => return Err(format!("rules 字段必须是列表，实际是 {}", yaml_kind(other))),
     };
 
-    let user_block = compute_user_rules(user_rules);
+    let mut injected: Vec<String> = if app_proxy.enabled {
+        compute_injected_rules(app_proxy)
+    } else {
+        Vec::new()
+    };
+    let mut user_block = compute_user_rules(user_rules);
+
+    // Both blocks are generated before anything is written so the outbound
+    // sanity pass below runs exactly once per merge, against the document that
+    // already carries the profile's `proxies:` and `proxy-groups:`.
+    remap_unknown_targets(map, &mut injected, &mut user_block);
+
     let user_block_has_match = user_block.iter().any(|line| is_terminal_match(line));
 
     let mut rules: Vec<String> = Vec::new();
 
-    if app_proxy.enabled {
-        let injected = compute_injected_rules(app_proxy);
-
+    if !injected.is_empty() {
         if app_proxy.mode == AppProxyMode::Whitelist {
             // The injected block already terminates with MATCH,DIRECT. The
             // profile's own terminal MATCH would be unreachable below it, so
@@ -573,12 +582,10 @@ fn apply_rules(
             profile_rules.retain(|line| !is_terminal_match(line));
         }
 
-        if !injected.is_empty() {
-            // Strip the block a previous merge already prepended. Without this,
-            // re-merging a generated runtime config doubles every per-app rule.
-            let injected_set: HashSet<&str> = injected.iter().map(String::as_str).collect();
-            profile_rules.retain(|line| !injected_set.contains(line.as_str()));
-        }
+        // Strip the block a previous merge already prepended. Without this,
+        // re-merging a generated runtime config doubles every per-app rule.
+        let injected_set: HashSet<&str> = injected.iter().map(String::as_str).collect();
+        profile_rules.retain(|line| !injected_set.contains(line.as_str()));
 
         rules.extend(injected);
     }
@@ -607,6 +614,207 @@ fn apply_rules(
 
     set_key(map, "rules", seq_of(&rules));
     Ok(())
+}
+
+/* ------------------------------------------------------------------------- *
+ * Outbound sanity pass ("Proxy [PROXY] not found")
+ * ------------------------------------------------------------------------- *
+ *
+ * Per-app rules and user rules are written against `default_proxy_group` (a
+ * hard-coded `PROXY` whenever the user never picked one). Airport subscriptions
+ * are free to name their groups anything — `🚀 节点选择`, `Proxy`, `漏网之鱼` — and
+ * frequently ship **no** `PROXY` group at all. Mihomo then refuses the whole
+ * configuration:
+ *
+ * ```text
+ * parse config error: proxy [PROXY] not found
+ * ```
+ *
+ * ...and the core exits on startup, which the UI can only report as "内核启动后
+ * 意外退出". Rather than making the user hunt for a rule they never wrote, every
+ * generated target is validated against the outbounds the merged document
+ * actually declares and re-pointed at the best available group.
+ */
+
+/// Targets Mihomo always accepts, whether or not the profile declares them.
+///
+/// `DIRECT` / `REJECT` are the two documented rule actions, `PASS` and
+/// `COMPATIBLE` are the rule-level control targets, `REJECT-DROP` is the
+/// silent-drop variant, and `GLOBAL` is the selector group Mihomo synthesises for
+/// every runtime — so a `MATCH,GLOBAL` rule a user wrote by hand is valid and
+/// must never be "repaired" into something else.
+const BUILTIN_OUTBOUNDS: [&str; 6] = [
+    TARGET_DIRECT,
+    TARGET_REJECT,
+    "PASS",
+    "COMPATIBLE",
+    "REJECT-DROP",
+    "GLOBAL",
+];
+
+/// Optional trailing flag on `IP-CIDR` / `IP-CIDR6` / `GEOIP` rules.
+const NO_RESOLVE_FLAG: &str = "no-resolve";
+
+/// Every name a rule may legally point at in this document.
+///
+/// `proxies` contributes the nodes, `proxy-groups` the policy groups, and
+/// [`BUILTIN_OUTBOUNDS`] the four targets that need no declaration.
+fn collect_outbound_names(map: &Mapping) -> HashSet<String> {
+    let mut names: HashSet<String> = BUILTIN_OUTBOUNDS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+
+    for key in ["proxies", "proxy-groups"] {
+        let Some(Value::Sequence(entries)) = find(map, key) else {
+            continue;
+        };
+
+        for entry in entries {
+            let Some(name) = entry
+                .as_mapping()
+                .and_then(|mapping| find(mapping, "name"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                names.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    names
+}
+
+/// Best replacement target for an unknown group name.
+///
+/// Preference order: the first `select` group (the one a user actually clicks in
+/// a panel), then the first declared group of any type, then `DIRECT` — a direct
+/// rule always parses, so the core boots even on a profile with no groups at all.
+fn fallback_proxy_group(map: &Mapping) -> String {
+    let Some(Value::Sequence(groups)) = find(map, "proxy-groups") else {
+        return TARGET_DIRECT.to_string();
+    };
+
+    let group_name = |entry: &Value| -> Option<String> {
+        entry
+            .as_mapping()
+            .and_then(|mapping| find(mapping, "name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    };
+
+    let group_type = |entry: &Value| -> String {
+        entry
+            .as_mapping()
+            .and_then(|mapping| find(mapping, "type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+    };
+
+    // A `select` group is the only one a user can steer from the panel, so it is
+    // the most useful place to dump traffic that was meant for a missing group.
+    if let Some(name) = groups
+        .iter()
+        .find(|entry| group_type(entry) == "select")
+        .and_then(group_name)
+    {
+        return name;
+    }
+
+    groups
+        .iter()
+        .find_map(group_name)
+        .unwrap_or_else(|| TARGET_DIRECT.to_string())
+}
+
+/// Re-point every generated rule whose target is not a declared outbound.
+///
+/// Only the generated blocks (per-app + user rules) are rewritten: the profile's
+/// own rules are the subscription author's business, and mangling them would hide
+/// a real problem from the user instead of fixing ours.
+fn remap_unknown_targets(map: &Mapping, injected: &mut [String], user_block: &mut [String]) {
+    if injected.is_empty() && user_block.is_empty() {
+        return;
+    }
+
+    let valid = collect_outbound_names(map);
+    let fallback = fallback_proxy_group(map);
+
+    let remapped =
+        remap_targets(injected, &valid, &fallback) + remap_targets(user_block, &valid, &fallback);
+
+    if remapped > 0 {
+        log::warn!(
+            "{remapped} 条规则的代理策略组在当前配置中不存在，已回退到 \"{fallback}\"（避免内核报 Proxy not found 无法启动）"
+        );
+    }
+}
+
+/// Rewrite one block in place; returns how many lines changed.
+fn remap_targets(lines: &mut [String], valid: &HashSet<String>, fallback: &str) -> usize {
+    let mut remapped = 0;
+
+    for line in lines.iter_mut() {
+        let Some(fixed) = remap_rule_target(line, valid, fallback) else {
+            continue;
+        };
+
+        log::warn!("规则 \"{}\" 的目标不存在，已改为 \"{fixed}\"", line.as_str());
+        *line = fixed;
+        remapped += 1;
+    }
+
+    remapped
+}
+
+/// Return the line with its target replaced, or `None` when it is already valid.
+///
+/// The target is the last comma-separated field, except on `IP-CIDR` / `GEOIP`
+/// style rules where an optional trailing `no-resolve` flag follows it.
+fn remap_rule_target(line: &str, valid: &HashSet<String>, fallback: &str) -> Option<String> {
+    let mut fields: Vec<&str> = line.split(',').collect();
+    if fields.len() < 2 {
+        return None;
+    }
+
+    let mut index = fields.len() - 1;
+    if fields[index].trim().eq_ignore_ascii_case(NO_RESOLVE_FLAG) {
+        if index == 0 {
+            return None;
+        }
+        index -= 1;
+    }
+
+    // `index == 0` would mean the rule type itself is the target: malformed, and
+    // not something a rewrite could improve.
+    if index == 0 {
+        return None;
+    }
+
+    let target = fields[index].trim();
+    if target.is_empty() || valid.contains(target) {
+        return None;
+    }
+
+    fields[index] = fallback;
+
+    // Rebuild canonically: Clash tolerates spaces around the commas, but the
+    // generated file should not depend on how the user typed the rule.
+    Some(
+        fields
+            .iter()
+            .map(|field| field.trim())
+            .collect::<Vec<&str>>()
+            .join(","),
+    )
 }
 
 /// Turn one `rules:` entry into the canonical `TYPE,PAYLOAD,TARGET` string.
@@ -1121,13 +1329,19 @@ rules:
         let doc = parse(&merged);
 
         assert_eq!(num_at(&doc, "mixed-port"), Some(7890));
+        // An empty profile declares neither `proxies` nor `proxy-groups`, so
+        // `PROXY` / `AUTO` do not exist and Mihomo would refuse the file with
+        // "proxy [PROXY] not found". The outbound sanity pass re-points those
+        // rules at `DIRECT` (no group to fall back to), which always parses —
+        // the core starts, and the UI can report "no profile selected" instead of
+        // "内核启动后意外退出".
         assert_eq!(
             seq_at(&doc, "rules"),
             vec![
-                "PROCESS-NAME,chrome.exe,PROXY".to_string(),
+                "PROCESS-NAME,chrome.exe,DIRECT".to_string(),
                 "PROCESS-NAME,steam.exe,DIRECT".to_string(),
                 "PROCESS-NAME,qbittorrent.exe,REJECT".to_string(),
-                "PROCESS-NAME,Telegram.exe,AUTO".to_string(),
+                "PROCESS-NAME,Telegram.exe,DIRECT".to_string(),
             ]
         );
     }
@@ -1868,6 +2082,181 @@ custom-key:
             )
             .expect("full"),
             "merge_runtime_config must stay a pure forwarder"
+        );
+    }
+
+    /* -------------------- airport profile: no PROXY group ---------------- */
+
+    /// A realistic airport subscription: one emoji-named `select` group, no
+    /// `PROXY` group, and no node that happens to be called `PROXY`.
+    const AIRPORT_YAML: &str = r#"
+mixed-port: 7890
+allow-lan: false
+mode: rule
+log-level: info
+proxies:
+  - { name: "🇭🇰 香港 01", type: ss, server: hk01.example.net, port: 8443, cipher: aes-256-gcm, password: "PLACEHOLDER" }
+proxy-groups:
+  - { name: "🚀 节点选择", type: select, proxies: ["🇭🇰 香港 01", DIRECT] }
+  - { name: "♻️ 自动选择", type: url-test, proxies: ["🇭🇰 香港 01"], url: "https://www.gstatic.com/generate_204", interval: 300 }
+rules:
+  - MATCH,🚀 节点选择
+"#;
+
+    #[test]
+    fn airport_profile_remaps_missing_proxy_group_to_the_select_group() {
+        // `default_proxy_group` is the stock `PROXY`, which this profile does not
+        // declare — the exact configuration that made Mihomo refuse to start.
+        let cfg = config(AppProxyMode::Override, true);
+        assert_eq!(cfg.default_proxy_group, "PROXY");
+
+        let merged = merge_runtime_config(AIRPORT_YAML, &AppSettings::default(), &cfg)
+            .expect("an airport profile must merge cleanly");
+        let map = parse(&merged);
+        let rules = seq_at(&map, "rules");
+
+        // The rewritten target: the first `select` group of the profile.
+        assert!(
+            rules.contains(&"PROCESS-NAME,chrome.exe,🚀 节点选择".to_string()),
+            "chrome.exe must be routed through the airport's select group, got {rules:?}"
+        );
+        assert!(
+            !rules.iter().any(|line| line.ends_with(",PROXY")),
+            "no rule may still name the missing PROXY group: {rules:?}"
+        );
+        // Every generated per-app rule follows the same remap, including the one
+        // that explicitly asked for the (also missing) `AUTO` group.
+        assert!(rules.contains(&"PROCESS-NAME,Telegram.exe,🚀 节点选择".to_string()));
+        assert!(rules.contains(&"PROCESS-NAME,steam.exe,DIRECT".to_string()));
+        assert!(rules.contains(&"PROCESS-NAME,qbittorrent.exe,REJECT".to_string()));
+
+        // The profile's own rules are untouched: they already name a real group.
+        assert!(rules.contains(&"MATCH,🚀 节点选择".to_string()));
+    }
+
+    #[test]
+    fn airport_profile_remaps_user_rules_too() {
+        let user_rules = vec![
+            UserRule {
+                id: "u1".to_string(),
+                rule_type: "DOMAIN-SUFFIX".to_string(),
+                payload: "example.com".to_string(),
+                target: "PROXY".to_string(),
+                enabled: true,
+                comment: None,
+            },
+            // A built-in target must never be rewritten.
+            UserRule {
+                id: "u2".to_string(),
+                rule_type: "DOMAIN-SUFFIX".to_string(),
+                payload: "intranet.example.com".to_string(),
+                target: "DIRECT".to_string(),
+                enabled: true,
+                comment: None,
+            },
+        ];
+
+        let merged = merge_runtime_config_full(
+            AIRPORT_YAML,
+            &AppSettings::default(),
+            &config(AppProxyMode::Override, false),
+            &user_rules,
+            &DnsConfig::default(),
+            "",
+        )
+        .expect("merge");
+
+        let rules = seq_at(&parse(&merged), "rules");
+        assert!(
+            rules.contains(&"DOMAIN-SUFFIX,example.com,🚀 节点选择".to_string()),
+            "user rule must be remapped as well, got {rules:?}"
+        );
+        assert!(rules.contains(&"DOMAIN-SUFFIX,intranet.example.com,DIRECT".to_string()));
+    }
+
+    #[test]
+    fn declared_proxy_group_is_never_rewritten() {
+        // The base fixture *does* declare PROXY, so nothing changes: the remap
+        // must be a no-op rather than a blanket "always use the select group".
+        let merged = merge_runtime_config(BASE_YAML, &AppSettings::default(), &config(AppProxyMode::Override, true))
+            .expect("merge");
+        let rules = seq_at(&parse(&merged), "rules");
+
+        assert!(rules.contains(&"PROCESS-NAME,chrome.exe,PROXY".to_string()), "got {rules:?}");
+        // `AUTO` is a url-test group the profile declares, so it survives too.
+        assert!(rules.contains(&"PROCESS-NAME,Telegram.exe,AUTO".to_string()));
+    }
+
+    #[test]
+    fn fallback_prefers_select_then_any_group_then_direct() {
+        let select_first = parse(
+            r#"
+proxy-groups:
+  - { name: "🚀 节点选择", type: select, proxies: [DIRECT] }
+  - { name: "♻️ 自动选择", type: url-test, proxies: [DIRECT] }
+"#,
+        );
+        assert_eq!(fallback_proxy_group(&select_first), "🚀 节点选择");
+
+        // No `select` group at all: the first declared group wins.
+        let no_select = parse(
+            r#"
+proxy-groups:
+  - { name: "♻️ 自动选择", type: url-test, proxies: [DIRECT] }
+  - { name: "🔁 故障转移", type: fallback, proxies: [DIRECT] }
+"#,
+        );
+        assert_eq!(fallback_proxy_group(&no_select), "♻️ 自动选择");
+
+        // No groups: DIRECT always parses.
+        let none = parse("proxies: []\n");
+        assert_eq!(fallback_proxy_group(&none), TARGET_DIRECT);
+    }
+
+    #[test]
+    fn outbound_set_covers_nodes_groups_and_builtins() {
+        let map = parse(AIRPORT_YAML);
+        let valid = collect_outbound_names(&map);
+
+        assert!(valid.contains("🚀 节点选择"));
+        assert!(valid.contains("♻️ 自动选择"));
+        assert!(valid.contains("🇭🇰 香港 01"));
+        for builtin in BUILTIN_OUTBOUNDS {
+            assert!(valid.contains(builtin), "{builtin} must always be valid");
+        }
+        assert!(!valid.contains("PROXY"), "PROXY is not declared here");
+    }
+
+    #[test]
+    fn no_resolve_flag_is_kept_while_the_target_moves() {
+        let valid = collect_outbound_names(&parse(AIRPORT_YAML));
+
+        // `no-resolve` is a trailing flag, not the target.
+        assert_eq!(
+            remap_rule_target("IP-CIDR,1.2.3.0/24,PROXY,no-resolve", &valid, "🚀 节点选择")
+                .as_deref(),
+            Some("IP-CIDR,1.2.3.0/24,🚀 节点选择,no-resolve")
+        );
+
+        // A valid target and a two-field MATCH rule are left alone.
+        assert!(remap_rule_target("MATCH,DIRECT", &valid, "🚀 节点选择").is_none());
+        assert!(remap_rule_target("GEOMATCH", &valid, "🚀 节点选择").is_none());
+    }
+
+    #[test]
+    fn remapped_airport_merge_stays_idempotent() {
+        let cfg = config(AppProxyMode::Whitelist, true);
+        let settings = AppSettings::default();
+
+        let first = merge_runtime_config(AIRPORT_YAML, &settings, &cfg).expect("first");
+        let second = merge_runtime_config(&first, &settings, &cfg).expect("second");
+
+        assert_eq!(first, second, "remapping must not break idempotency");
+        let rules = seq_at(&parse(&second), "rules");
+        assert_eq!(
+            rules.iter().filter(|line| line.contains("chrome.exe")).count(),
+            1,
+            "the per-app block must not be duplicated: {rules:?}"
         );
     }
 }

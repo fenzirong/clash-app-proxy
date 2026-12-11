@@ -79,6 +79,50 @@ pub fn run() {
                         }
                     }
                 });
+
+                // `auto_start_core`: the machine should be proxying right after
+                // login, before anyone opens the window. `start_core` waits for
+                // the controller port and applies the system proxy itself, so the
+                // whole boot sequence is one call on the async runtime — the
+                // setup hook cannot await, and must not block the event loop.
+                let boot_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    use tauri::Emitter;
+
+                    let state = boot_handle.state::<core::AppState>();
+                    if !state.get_settings().await.auto_start_core {
+                        return;
+                    }
+
+                    match state.start_core().await {
+                        Ok(status) if status.running => {
+                            log::info!("开机自启动内核成功");
+                            let _ = boot_handle.emit(
+                                tray::TRAY_STATE_EVENT,
+                                tray::TrayStateEvent::boot(true, None),
+                            );
+                        }
+                        Ok(status) => {
+                            // A dead child already recorded the reason in
+                            // `last_error`; the UI reads it from there.
+                            log::warn!(
+                                "开机自启动内核未运行: {}",
+                                status.last_error.unwrap_or_else(|| "未知原因".to_string())
+                            );
+                            let _ = boot_handle.emit(
+                                tray::TRAY_STATE_EVENT,
+                                tray::TrayStateEvent::boot(false, None),
+                            );
+                        }
+                        Err(err) => {
+                            log::warn!("开机自启动内核失败: {err}");
+                            let _ = boot_handle.emit(
+                                tray::TRAY_STATE_EVENT,
+                                tray::TrayStateEvent::boot(false, Some(err)),
+                            );
+                        }
+                    }
+                });
             }
 
             // `app` is unused when the desktop block above is compiled out.
@@ -140,6 +184,7 @@ pub fn run() {
             commands::mihomo_cmds::mihomo_flush_fake_ip,
             commands::mihomo_cmds::mihomo_update_geo,
             commands::mihomo_cmds::mihomo_get_memory,
+            commands::mihomo_cmds::get_core_logs,
             // ---- toolbox: rules, DNS, diagnostics, core manager, backup --
             commands::tools_cmds::get_user_rules,
             commands::tools_cmds::save_user_rules,
@@ -158,8 +203,25 @@ pub fn run() {
             commands::tools_cmds::webdav_backup_now,
             commands::tools_cmds::webdav_restore_now,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        // `build` + `run(callback)` instead of the one-shot `.run(context)`:
+        // the callback is the only place that reliably observes
+        // `RunEvent::Exit`, and that is where the backend must clean up.
+        //
+        // Without it, closing the app (window close, `Cmd+Q`, an OS logout, or a
+        // panic-free early exit path) left an orphan `mihomo` holding the mixed
+        // and controller ports *and* the WinINet/GNOME proxy pointing at it — so
+        // every browser on the machine broke until the user fixed it by hand.
+        // `shutdown_blocking` is sync on purpose: by the time `Exit` fires the
+        // async runtime may already be winding down.
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+
+                app_handle.state::<core::AppState>().shutdown_blocking();
+            }
+        });
 }
 
 /* ------------------------------------------------------------------------- *

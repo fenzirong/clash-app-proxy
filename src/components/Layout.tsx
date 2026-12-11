@@ -253,10 +253,12 @@ export default function Layout({ children }: LayoutProps) {
   }, [activeTab]);
 
   /* Toast lifetime. `toastMessage.id` changes on every raise, so a burst of
-     toasts each get their own full duration. */
+     toasts each get their own full duration. Errors carry multi-line backend
+     diagnostics, so they stay up more than twice as long as a routine notice. */
   useEffect(() => {
     if (!toastMessage) return;
-    const timer = window.setTimeout(dismissToast, 2800);
+    const duration = toastMessage.tone === 'error' ? 6000 : 2800;
+    const timer = window.setTimeout(dismissToast, duration);
     return () => window.clearTimeout(timer);
   }, [toastMessage, dismissToast]);
 
@@ -594,10 +596,12 @@ function ToastViewport({ message, onDismiss, translate }: ToastViewportProps) {
     >
       <div
         key={message.id}
-        className={`pointer-events-auto flex max-w-[92vw] animate-slide-up items-center gap-2 rounded-lg border bg-card px-3 py-2 shadow-pop ${tone.ring}`}
+        className={`pointer-events-auto flex max-w-md animate-slide-up items-start gap-2 rounded-lg border bg-card px-3 py-2 shadow-pop ${tone.ring}`}
       >
-        <Icon className={`size-4 shrink-0 ${tone.text}`} strokeWidth={2.1} />
-        <span className="text-[12.5px] font-medium text-foreground">{label}</span>
+        <Icon className={`mt-0.5 size-4 shrink-0 ${tone.text}`} strokeWidth={2.1} />
+        <span className="min-w-0 flex-1 break-words whitespace-pre-wrap text-[12.5px] font-medium leading-snug text-foreground">
+          {label}
+        </span>
         <button
           type="button"
           onClick={onDismiss}

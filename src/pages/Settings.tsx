@@ -590,6 +590,14 @@ export default function Settings() {
         });
       } catch (err) {
         showToast({ text: errorText(err), tone: 'error' });
+        // Re-read the status so the persistent `lastError` banner explains this
+        // failure instead of showing a stale, unrelated message.
+        try {
+          setStatus(await tauriApi.getCoreStatus());
+        } catch {
+          // Keep the previous status when the re-read itself fails.
+        }
+        emitStateChanged({ source: 'settings-page', scope: 'core' });
       } finally {
         setCoreBusy(null);
       }

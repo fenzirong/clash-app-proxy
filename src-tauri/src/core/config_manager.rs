@@ -42,6 +42,17 @@ use crate::models::{
 /// Stable id of the seeded built-in profile.
 pub const DEFAULT_PROFILE_ID: &str = "profile-default";
 
+/// Header line that identifies a file as *our* built-in default profile.
+///
+/// The upgrade path compares against it so a user's own hand-written profile can
+/// never be overwritten by accident.
+pub const DEFAULT_PROFILE_MARKER: &str = "# clash-app-proxy 内置默认配置";
+
+/// The v0.2.0 built-in profile shipped this rule. It is why a fresh install
+/// could fail to boot: `GEOIP` makes Mihomo fetch `Country.mmdb` from GitHub on
+/// the very first run, and an offline / blocked network kills the core.
+const LEGACY_DEFAULT_GEOIP_RULE: &str = "- GEOIP,CN,DIRECT";
+
 /// Built-in default profile, written on first run.
 ///
 /// It deliberately ships **no** real servers: it exists so Rule mode, the rule
@@ -96,7 +107,11 @@ rules:
   - DOMAIN-SUFFIX,youtube.com,PROXY
   - DOMAIN-KEYWORD,telegram,PROXY
   - DOMAIN-SUFFIX,cn,DIRECT
-  - GEOIP,CN,DIRECT
+  # 刻意不使用 GEOIP 规则：首次启动时它会强制内核下载 GeoIP 数据库，
+  # 网络不通就会直接退出。这里改用纯 CIDR 规则，保证零网络依赖即可启动。
+  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
   - MATCH,PROXY
 "#;
 
@@ -427,6 +442,12 @@ impl ConfigManager {
     ///
     /// Returns `true` when a profile was created.
     pub fn seed_default_profile(&self) -> Result<bool, String> {
+        // An install upgraded from v0.2.0 keeps its profile file, so the broken
+        // `GEOIP,CN` rule would survive forever without this repair pass.
+        if let Err(err) = self.upgrade_builtin_default_profile() {
+            log::warn!("升级内置默认配置失败: {err}");
+        }
+
         if !self.load_profiles().is_empty() {
             return Ok(false);
         }
@@ -472,6 +493,64 @@ impl ConfigManager {
             ..Default::default()
         };
         self.save_profiles(&[item])?;
+        Ok(true)
+    }
+
+    /* ------------------------ built-in profile upgrade ------------------- */
+
+    /// Replace a *pristine* v0.2.0 built-in profile with the current one.
+    ///
+    /// v0.2.0 shipped `- GEOIP,CN,DIRECT` inside `DEFAULT_PROFILE_YAML`. That
+    /// single rule makes Mihomo download `Country.mmdb` from GitHub before the
+    /// controller comes up, so a fresh install on an offline or blocked network
+    /// died with "内核已启动，但控制端口未就绪". Users who already have the file on
+    /// disk never re-run the seeder, hence this explicit repair pass.
+    ///
+    /// Only a file that (a) carries [`DEFAULT_PROFILE_MARKER`] and (b) still has
+    /// the legacy rule is touched: as soon as the user edits the profile the
+    /// marker/rule pair stops matching and their content is left alone.
+    ///
+    /// Returns `true` when the file was rewritten.
+    pub fn upgrade_builtin_default_profile(&self) -> Result<bool, String> {
+        let path = self.profile_path(DEFAULT_PROFILE_ID);
+        if !path.is_file() {
+            return Ok(false);
+        }
+
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) => {
+                log::warn!("读取内置默认配置失败({}): {err}", path.display());
+                return Ok(false);
+            }
+        };
+
+        if !content.contains(DEFAULT_PROFILE_MARKER) || !content.contains(LEGACY_DEFAULT_GEOIP_RULE)
+        {
+            return Ok(false);
+        }
+
+        self.write_profile_yaml(DEFAULT_PROFILE_ID, DEFAULT_PROFILE_YAML)?;
+        log::info!("已将内置默认配置升级到无 GEOIP 依赖的版本");
+
+        // Keep the index counts honest; a failure here is cosmetic, not fatal.
+        let (node_count, rule_count) = Self::analyze_profile_yaml(DEFAULT_PROFILE_YAML);
+        let mut profiles = self.load_profiles();
+        let mut touched = false;
+        for item in profiles.iter_mut() {
+            if item.id == DEFAULT_PROFILE_ID {
+                item.node_count = node_count;
+                item.rule_count = rule_count;
+                item.updated_at = now_iso();
+                touched = true;
+            }
+        }
+        if touched {
+            if let Err(err) = self.save_profiles(&profiles) {
+                log::warn!("更新内置默认配置索引失败: {err}");
+            }
+        }
+
         Ok(true)
     }
 
@@ -711,6 +790,63 @@ mod tests {
         assert_eq!(loaded.default_proxy_group, "节点选择");
     }
 
+    /* ------------------- built-in profile self-healing ------------------- */
+
+    #[test]
+    fn upgrade_repairs_a_v020_default_profile() {
+        let manager = temp_manager("upgrade-default");
+        manager.ensure_dirs().expect("ensure_dirs");
+
+        // Exactly what v0.2.0 left on disk.
+        let legacy = DEFAULT_PROFILE_YAML.replace(
+            "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n",
+            "  - GEOIP,CN,DIRECT\n",
+        );
+        let legacy = legacy
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("# 刻意不使用"))
+            .filter(|line| !line.trim_start().starts_with("# 网络不通就会直接退出"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(legacy.contains(DEFAULT_PROFILE_MARKER));
+        assert!(legacy.contains(LEGACY_DEFAULT_GEOIP_RULE));
+        manager
+            .write_profile_yaml(DEFAULT_PROFILE_ID, &legacy)
+            .expect("write legacy profile");
+
+        assert!(manager.upgrade_builtin_default_profile().expect("upgrade"));
+
+        let upgraded = manager
+            .read_profile_yaml(DEFAULT_PROFILE_ID)
+            .expect("read upgraded");
+        assert!(
+            !upgraded.contains(LEGACY_DEFAULT_GEOIP_RULE),
+            "the GEOIP rule must be gone: {upgraded}"
+        );
+        assert!(upgraded.contains("- IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"));
+        assert_eq!(
+            ConfigManager::analyze_profile_yaml(&upgraded).1,
+            ConfigManager::analyze_profile_yaml(DEFAULT_PROFILE_YAML).1
+        );
+
+        // Second run is a no-op, and so is a user-owned profile.
+        assert!(!manager.upgrade_builtin_default_profile().expect("no-op"));
+        manager
+            .write_profile_yaml("profile-mine", "rules:\n  - GEOIP,CN,DIRECT\n")
+            .expect("write user profile");
+        assert!(!manager.upgrade_builtin_default_profile().expect("no-op"));
+        assert_eq!(
+            manager.read_profile_yaml("profile-mine").expect("read"),
+            "rules:\n  - GEOIP,CN,DIRECT\n"
+        );
+    }
+
+    #[test]
+    fn upgrade_is_a_no_op_without_the_built_in_profile() {
+        let manager = temp_manager("upgrade-missing");
+        assert!(!manager.upgrade_builtin_default_profile().expect("no-op"));
+    }
+
     #[test]
     fn seeding_creates_one_active_profile() {
         let manager = temp_manager("seed");
@@ -733,8 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn seeding_is_skipped_when_profiles_exist() {
-        let manager = temp_manager("no-seed");
+    fn seeding_is_skipped_when_profiles_exist() {        let manager = temp_manager("no-seed");
         manager.ensure_dirs().expect("ensure_dirs");
         manager
             .save_profiles(&[ProfileItem {
@@ -824,7 +959,11 @@ mod tests {
     fn analyze_counts_nodes_and_rules() {
         let (nodes, rules) = ConfigManager::analyze_profile_yaml(DEFAULT_PROFILE_YAML);
         assert_eq!(nodes, 0, "builtin profile ships no real nodes");
-        assert_eq!(rules, 9);
+        assert_eq!(rules, 11);
+        assert!(
+            !DEFAULT_PROFILE_YAML.contains("GEOIP,CN"),
+            "the built-in profile must boot without downloading GeoIP"
+        );
 
         let yaml = r#"
 proxies:

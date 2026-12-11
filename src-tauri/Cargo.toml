@@ -1,6 +1,6 @@
 [package]
 name = "clash-app-proxy"
-version = "0.2.0"
+version = "0.2.1"
 description = "A modern cross-platform Clash GUI client with rule-mode per-app proxy routing"
 authors = ["Clash App Proxy contributors"]
 edition = "2021"
@@ -25,7 +25,15 @@ serde_yaml = "0.9"
 tokio = { version = "1", features = ["full"] }
 # `json` for controller + WebDAV payloads, `rustls-tls` so Android builds do not
 # need a system OpenSSL cross-toolchain.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `gzip` + `deflate` decode compressed subscription responses transparently (every
+# major Clash panel answers with `Content-Encoding: gzip`); both codecs are pure
+# Rust, so the Android build picks up no native compression library.
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "rustls-tls",
+    "gzip",
+    "deflate",
+] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 directories = "5"

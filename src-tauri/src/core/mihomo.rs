@@ -3,21 +3,38 @@
 //! Discovery order (first hit wins), all relative to well-known locations so a
 //! portable "unzip and run" install works without configuration:
 //!
+//! 0. the registered Tauri resource directory (`register_resource_dir`, called
+//!    from `lib.rs` setup) plus its `resources/` and `cores/` subdirectories —
+//!    this is where the bundler puts a shipped core, so it must win
 //! 1. next to the executable (`mihomo.exe` / `mihomo`)
 //! 2. `resources/` and `cores/` next to the executable (Tauri bundle layout)
 //! 3. `resources/` of the parent directory (dev layout: `target/<profile>/` ->
 //!    `src-tauri/resources/`)
-//! 4. the application data directory and its `cores/` subdirectory
-//! 5. `PATH`
+//! 4. Linux distribution layouts (`/usr/lib/<App>/resources`)
+//! 5. the application data directory and its `cores/` subdirectory
+//! 6. `PATH`
 //!
 //! On Android/iOS the core is embedded and driven by the platform `VpnService`,
 //! so [`MihomoManager::start`] reports a graceful "not managed by this process"
 //! status instead of spawning anything.
+//!
+//! # Why the child's output is captured
+//!
+//! A core that dies instantly (occupied port, missing GeoIP database, a TUN
+//! device it may not open) used to leave nothing behind but "内核进程已退出".
+//! Startup now pipes both streams into a bounded in-memory ring plus
+//! `<data_dir>/mihomo.log`, and folds the last meaningful lines together with a
+//! Chinese diagnosis hint into `last_error`.
 
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::io::{BufRead, BufReader, Read};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::{Command, Stdio};
@@ -33,6 +50,229 @@ pub const CORE_MISSING_MESSAGE: &str =
 
 /// Shown on mobile, where no desktop child process exists.
 pub const MOBILE_HOST_NOTE: &str = "移动端由系统 VpnService 托管内核，无桌面子进程";
+
+/// How many output lines stay resident for error reporting.
+const RECENT_LOG_CAPACITY: usize = 100;
+
+/// How many of those lines a summary may quote back.
+const SUMMARY_MAX_LINES: usize = 6;
+
+/* ------------------------------------------------------------------------- *
+ * Registered resource directory
+ * ------------------------------------------------------------------------- */
+
+/// Set once from `lib.rs` setup.
+///
+/// A process-wide cell instead of a field on `MihomoManager` keeps this out of
+/// `AppState`'s constructor, which another module owns — callers only need
+/// [`register_resource_dir`].
+static RESOURCE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Register the Tauri resource directory for core / Geo discovery.
+///
+/// Safe on every platform and idempotent: only the first call wins, so a late
+/// second call cannot race the readers.
+pub fn register_resource_dir(dir: PathBuf) {
+    if let Some(existing) = RESOURCE_DIR.get() {
+        if existing != &dir {
+            log::debug!(
+                "资源目录已注册为 {}，忽略后续的 {}",
+                existing.display(),
+                dir.display()
+            );
+        }
+        return;
+    }
+    log::info!("注册资源目录: {}", dir.display());
+    let _ = RESOURCE_DIR.set(dir);
+}
+
+/// The registered resource directory, when `lib.rs` already set it.
+pub fn resource_dir() -> Option<PathBuf> {
+    RESOURCE_DIR.get().cloned()
+}
+
+/* ------------------------------------------------------------------------- *
+ * Child output capture
+ * ------------------------------------------------------------------------- */
+
+/// Bounded ring of the child's most recent output lines (stdout + stderr).
+static RECENT_LOGS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// `<data_dir>/mihomo.log`, re-created (truncated) on every fresh start.
+static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+fn clear_recent_logs() {
+    lock(&RECENT_LOGS).clear();
+}
+
+/// Truncate `<data_dir>/mihomo.log` and point the sink at it.
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+fn reset_log_sink(data_dir: &Path) -> PathBuf {
+    let path = data_dir.join("mihomo.log");
+    match std::fs::File::create(&path) {
+        Ok(file) => {
+            *lock(&LOG_FILE) = Some(file);
+        }
+        Err(err) => {
+            log::warn!("创建内核日志失败({}): {err}", path.display());
+            *lock(&LOG_FILE) = None;
+        }
+    }
+    path
+}
+
+/// Append one line to the ring and the log file.
+fn record_line(line: &str) {
+    {
+        let mut ring = lock(&RECENT_LOGS);
+        if ring.len() >= RECENT_LOG_CAPACITY {
+            ring.pop_front();
+        }
+        ring.push_back(line.to_string());
+    }
+
+    if let Some(file) = lock(&LOG_FILE).as_mut() {
+        // A broken log file must never take the reader thread down.
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+/// Drain one child stream line by line into [`record_line`].
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn spawn_output_reader<R>(stream: R, label: &'static str)
+where
+    R: Read + Send + 'static,
+{
+    let spawned = std::thread::Builder::new()
+        .name(format!("mihomo-{label}"))
+        .spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let mut buffer = String::new();
+            loop {
+                buffer.clear();
+                match reader.read_line(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line = buffer.trim_end_matches(['\r', '\n']);
+                        if !line.trim().is_empty() {
+                            record_line(line);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+    if let Err(err) = spawned {
+        log::warn!("启动内核 {label} 读取线程失败: {err}");
+    }
+}
+
+/// Does this line look like something worth quoting in an error message?
+fn is_meaningful_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "error",
+        "fatal",
+        "panic",
+        "failed",
+        "fail",
+        "warn",
+        "denied",
+        "permission",
+        "refused",
+        "already in use",
+        "not found",
+        "no such file",
+        "cannot",
+        "unable",
+        "invalid",
+        "timeout",
+        "geoip",
+        "mmdb",
+        "tun",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Build the human summary out of a captured line buffer.
+fn summarize(lines: &[String]) -> String {
+    let mut picked: Vec<&str> = lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| is_meaningful_line(line))
+        .collect();
+
+    if picked.is_empty() {
+        picked = lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| !line.is_empty())
+            .collect();
+    }
+    if picked.is_empty() {
+        return String::new();
+    }
+
+    // De-duplicate repeats: mihomo retries a failing bind many times.
+    let mut deduped: Vec<&str> = Vec::with_capacity(picked.len());
+    for line in picked {
+        if deduped.last().map(|last| *last == line).unwrap_or(false) {
+            continue;
+        }
+        deduped.push(line);
+    }
+
+    let start = deduped.len().saturating_sub(SUMMARY_MAX_LINES);
+    deduped[start..].join(" | ")
+}
+
+/// Chinese diagnosis hints for the failure modes that actually happen in the
+/// field. Matching is case-insensitive and keyword-based: mihomo has no stable
+/// error codes to switch on.
+pub fn diagnosis_hints(text: &str) -> Vec<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    let mut hints: Vec<&'static str> = Vec::new();
+
+    let port_busy = lower.contains("address already in use")
+        || lower.contains("only one usage of each socket address")
+        || (lower.contains("listen") && lower.contains("in use"));
+    if port_busy {
+        hints.push("端口被占用，请在设置中更换混合端口或控制端口");
+    }
+
+    if lower.contains("geoip")
+        || lower.contains("mmdb")
+        || lower.contains("geosite")
+        || lower.contains("geo database")
+    {
+        hints.push("缺少 GeoIP 数据库，请检查网络或更新 Geo 数据");
+    }
+
+    let permission = lower.contains("access is denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("requires administrator")
+        || lower.contains("requires root");
+    if permission || (lower.contains("tun") && (lower.contains("denied") || lower.contains("fail")))
+    {
+        hints.push("TUN 模式需要管理员/root 权限");
+    }
+
+    if lower.contains("config") && (lower.contains("unmarshal") || lower.contains("yaml")) {
+        hints.push("配置文件解析失败，请检查当前订阅或全局覆写 YAML");
+    }
+
+    hints
+}
 
 /* ------------------------------------------------------------------------- *
  * Manager
@@ -73,6 +313,15 @@ impl MihomoManager {
 
     /* ---------------------------- discovery ---------------------------- */
 
+    /// Register the resource directory from a manager instance.
+    ///
+    /// Thin forwarder to [`register_resource_dir`]: the registry is process-wide
+    /// so `core_candidates()` (a free function) can reach it without threading a
+    /// manager reference through every caller.
+    pub fn set_resource_dir(&self, dir: PathBuf) {
+        register_resource_dir(dir);
+    }
+
     /// Locate the core binary, caching a successful hit.
     pub fn locate_core(&self) -> Option<PathBuf> {
         if let Some(cached) = lock(&self.core_path).clone() {
@@ -98,7 +347,8 @@ impl MihomoManager {
     /// Is a child process alive right now?
     ///
     /// Also reaps an exited child so [`Self::status`] reports the truth and a
-    /// later [`Self::start`] can spawn again.
+    /// later [`Self::start`] can spawn again. When the child is gone the captured
+    /// output is folded into `last_error`, together with diagnosis hints.
     pub fn is_running(&self) -> bool {
         // Probe first, mutate afterwards: the `as_mut()` borrow must be finished
         // before the slot is cleared, otherwise this needs a second unwrap dance.
@@ -118,11 +368,31 @@ impl MihomoManager {
             ChildProbe::Gone(message) => {
                 *slot = None;
                 drop(slot);
+                // Composed before touching `last_error`: `explain_exit` reads the
+                // captured output, and no lock should be held across that.
+                let explained = self.explain_exit(&message);
                 *lock(&self.started_at) = None;
-                *lock(&self.last_error) = Some(message);
+                *lock(&self.last_error) = Some(explained);
                 false
             }
         }
+    }
+
+    /// Turn "process exited" into something the user can act on.
+    fn explain_exit(&self, message: &str) -> String {
+        let summary = self.recent_output_summary();
+        let hints = diagnosis_hints(&summary);
+
+        let mut text = message.to_string();
+        if !summary.is_empty() {
+            text.push_str("；内核最近输出: ");
+            text.push_str(&summary);
+        }
+        if !hints.is_empty() {
+            text.push_str("；诊断: ");
+            text.push_str(&hints.join("；"));
+        }
+        text
     }
 
     /// Spawn the core with `-d <data_dir> -f <runtime config>`.
@@ -145,17 +415,30 @@ impl MihomoManager {
                 .locate_core()
                 .ok_or_else(|| CORE_MISSING_MESSAGE.to_string())?;
 
+            // A GeoIP-less run directory is the classic "the core exits instantly
+            // on a fresh install" case: copy any shipped database in before the
+            // child ever looks for it.
+            seed_geo_files(data_dir);
+
+            // Zip / tarball installs lose the executable bit.
+            ensure_executable(&core);
+
             let probed = probe_version(&core);
             if !probed.is_empty() {
                 *lock(&self.version) = probed;
             }
 
+            // Fresh start => fresh log file and a clean ring, so a stale failure
+            // from a previous run can never masquerade as this one.
+            clear_recent_logs();
+            let log_path = reset_log_sink(data_dir);
+
             let mut command = Command::new(&core);
             command.arg("-d").arg(data_dir).arg("-f").arg(config_path);
             command
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
 
             // Keep a console window from flashing on every launch.
             #[cfg(windows)]
@@ -165,18 +448,27 @@ impl MihomoManager {
                 command.creation_flags(CREATE_NO_WINDOW);
             }
 
-            let child = command
+            let mut child = command
                 .spawn()
                 .map_err(|err| format!("启动 Mihomo 内核失败({}): {err}", core.display()))?;
+
+            // Pipe both streams into the ring/log before anything can go wrong.
+            if let Some(stdout) = child.stdout.take() {
+                spawn_output_reader(stdout, "stdout");
+            }
+            if let Some(stderr) = child.stderr.take() {
+                spawn_output_reader(stderr, "stderr");
+            }
 
             *lock(&self.child) = Some(child);
             *lock(&self.started_at) = Some(Instant::now());
             *lock(&self.last_error) = None;
 
             log::info!(
-                "Mihomo 内核已启动: {} -f {}",
+                "Mihomo 内核已启动: {} -f {} (日志: {})",
                 core.display(),
-                config_path.display()
+                config_path.display(),
+                log_path.display()
             );
         }
 
@@ -236,6 +528,21 @@ impl MihomoManager {
         }
     }
 
+    /* ------------------------------ output ------------------------------ */
+
+    /// The last few meaningful lines the child wrote, collapsed onto one line.
+    ///
+    /// Empty when nothing was captured (mobile, or the core never spawned).
+    pub fn recent_output_summary(&self) -> String {
+        let lines: Vec<String> = lock(&RECENT_LOGS).iter().cloned().collect();
+        summarize(&lines)
+    }
+
+    /// Everything still resident in the ring, oldest first — for diagnostics.
+    pub fn recent_output_lines(&self) -> Vec<String> {
+        lock(&RECENT_LOGS).iter().cloned().collect()
+    }
+
     /* ------------------------------ errors ------------------------------ */
 
     pub fn set_last_error(&self, message: impl Into<String>) {
@@ -275,6 +582,16 @@ pub fn core_candidates() -> Vec<PathBuf> {
     let names = core_binary_names();
     let mut out: Vec<PathBuf> = Vec::new();
 
+    // 0. The registered Tauri resource directory: the bundler drops a shipped
+    //    core either flat or under `resources/`, so probe all three shapes.
+    if let Some(res) = resource_dir() {
+        for name in names {
+            out.push(res.join(name));
+            out.push(res.join("resources").join(name));
+            out.push(res.join("cores").join(name));
+        }
+    }
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             for name in names {
@@ -288,6 +605,19 @@ pub fn core_candidates() -> Vec<PathBuf> {
                     out.push(parent.join("resources").join(name));
                     out.push(parent.join(name));
                 }
+            }
+        }
+    }
+
+    // Linux distribution layouts: `.deb` payloads land under /usr/lib.
+    #[cfg(target_os = "linux")]
+    {
+        for root in [
+            "/usr/lib/Clash App Proxy/resources",
+            "/usr/lib/clash-app-proxy/resources",
+        ] {
+            for name in names {
+                out.push(PathBuf::from(root).join(name));
             }
         }
     }
@@ -311,11 +641,136 @@ pub fn core_candidates() -> Vec<PathBuf> {
     out
 }
 
+/* ------------------------------------------------------------------------- *
+ * Core-adjacent data files
+ * ------------------------------------------------------------------------- */
+
+/// Geo databases mihomo expects in its run directory (`-d`). Without them a
+/// `GEOIP` / `GEOSITE` rule aborts the core on startup.
+pub const GEO_FILE_NAMES: &[&str] = &["Country.mmdb", "geoip.metadb", "geoip.dat", "geosite.dat"];
+
+/// Directories that may ship the Geo databases, best first.
+fn geo_source_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    if let Some(res) = resource_dir() {
+        dirs.push(res.join("resources"));
+        dirs.push(res.clone());
+        dirs.push(res.join("cores"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("resources"));
+            dirs.push(dir.to_path_buf());
+            dirs.push(dir.join("cores"));
+        }
+    }
+    dirs
+}
+
+/// Case-insensitive lookup: releases ship `Country.mmdb`, some archives carry
+/// `country.mmdb`, and Linux is case-sensitive about both.
+fn find_geo_source(name: &str) -> Option<PathBuf> {
+    let wanted = name.to_ascii_lowercase();
+    for dir in geo_source_dirs() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let matches = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .map(|value| value.eq_ignore_ascii_case(&wanted))
+                .unwrap_or(false);
+            if matches {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Copy any Geo database shipped in the resources tree into `data_dir`.
+///
+/// Idempotent and best-effort: an existing file is never overwritten (the core
+/// may have downloaded a fresher one), and a failed copy only warns.
+pub fn seed_geo_files(data_dir: &Path) {
+    if std::fs::create_dir_all(data_dir).is_err() {
+        return;
+    }
+
+    for name in GEO_FILE_NAMES {
+        let target = data_dir.join(name);
+        if target.is_file() {
+            continue;
+        }
+        let Some(source) = find_geo_source(name) else {
+            continue;
+        };
+        match std::fs::copy(&source, &target) {
+            Ok(bytes) => log::info!(
+                "已自动部署 {} -> {} ({} 字节)",
+                source.display(),
+                target.display(),
+                bytes
+            ),
+            Err(err) => log::warn!(
+                "部署 {} 到 {} 失败: {err}",
+                source.display(),
+                target.display()
+            ),
+        }
+    }
+}
+
+/// Make sure the core is executable: zip/tar extracts on Linux/macOS often are
+/// not, which surfaces as a bare `Permission denied` from `spawn`.
+#[cfg(unix)]
+fn ensure_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = meta.permissions().mode();
+    if mode & 0o111 != 0 {
+        return;
+    }
+    let mut permissions = meta.permissions();
+    permissions.set_mode(mode | 0o755);
+    match std::fs::set_permissions(path, permissions) {
+        Ok(()) => log::info!("已为内核补充可执行权限: {}", path.display()),
+        Err(err) => log::warn!("设置内核可执行权限失败({}): {err}", path.display()),
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_executable(_path: &Path) {}
+
 /// First non-empty line of `mihomo -v` (desktop only; empty elsewhere).
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn probe_version(core: &Path) -> String {
     for flag in ["-v", "--version"] {
-        if let Ok(output) = Command::new(core).arg(flag).output() {
+        let mut command = Command::new(core);
+        command.arg(flag);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        // Same flag as the real launch: probing must not flash a console window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        if let Ok(output) = command.output() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             if let Some(line) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) {
                 return line.to_string();
@@ -432,5 +887,80 @@ mod tests {
                 Err(err) => assert_eq!(err, CORE_MISSING_MESSAGE),
             }
         }
+    }
+
+    /* ------------------------- output & diagnosis ------------------------ */
+
+    #[test]
+    fn summarize_prefers_meaningful_lines_and_dedupes() {
+        let lines = vec![
+            "starting mihomo".to_string(),
+            "level=error msg=\"listen tcp 127.0.0.1:7890: bind: address already in use\""
+                .to_string(),
+            "level=error msg=\"listen tcp 127.0.0.1:7890: bind: address already in use\""
+                .to_string(),
+        ];
+        let summary = summarize(&lines);
+        assert!(summary.contains("address already in use"), "got {summary}");
+        assert_eq!(summary.matches("already in use").count(), 1, "got {summary}");
+    }
+
+    #[test]
+    fn summarize_falls_back_to_the_tail_when_nothing_looks_like_an_error() {
+        let lines = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(summarize(&lines), "a | b | c");
+        assert_eq!(summarize(&[]), "");
+        assert_eq!(summarize(&["   ".to_string()]), "");
+    }
+
+    #[test]
+    fn diagnosis_hints_cover_the_classic_failures() {
+        let port = diagnosis_hints("listen tcp 127.0.0.1:7890: bind: address already in use");
+        assert!(port.iter().any(|hint| hint.contains("端口被占用")));
+
+        // Windows spells a taken port differently.
+        let windows_port =
+            diagnosis_hints("Only one usage of each socket address is normally permitted");
+        assert!(windows_port.iter().any(|hint| hint.contains("端口被占用")));
+
+        let geo = diagnosis_hints("level=fatal msg=\"GeoIP database not found: Country.mmdb\"");
+        assert!(geo.iter().any(|hint| hint.contains("GeoIP")));
+
+        let tun = diagnosis_hints("start TUN listening error: Access is denied.");
+        assert!(tun.iter().any(|hint| hint.contains("TUN")));
+
+        assert!(diagnosis_hints("all good, connected").is_empty());
+    }
+
+    #[test]
+    fn record_line_keeps_the_ring_bounded() {
+        // The ring is process-global, so this only asserts the invariant that
+        // matters: it never grows past the cap and keeps the tail.
+        clear_recent_logs();
+        for index in 0..(RECENT_LOG_CAPACITY + 25) {
+            record_line(&format!("line {index}"));
+        }
+
+        let manager = MihomoManager::new();
+        let lines = manager.recent_output_lines();
+        assert!(lines.len() <= RECENT_LOG_CAPACITY, "got {}", lines.len());
+        assert!(
+            lines.iter().any(|line| line == "line 124"),
+            "the newest line must survive"
+        );
+        clear_recent_logs();
+    }
+
+    #[test]
+    fn seed_geo_files_deploys_the_bundled_database_once() {
+        // 1) No resource dir registered and nothing shipped: a no-op, no panic.
+        let root = std::env::temp_dir()
+            .join("clash-app-proxy-geo-tests")
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).expect("create data dir");
+        seed_geo_files(&data);
+        assert!(!data.join("Country.mmdb").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

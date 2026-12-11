@@ -40,6 +40,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
@@ -56,9 +58,34 @@ use config_manager::ConfigManager;
 use controller::ControllerClient;
 use mihomo::MihomoManager;
 
-/// How long `start_core` waits for the controller to answer: 40 × 250 ms = 10 s.
-const CONTROLLER_BOOT_ATTEMPTS: u32 = 40;
+/// How long `start_core` waits for the controller to answer: 60 × 250 ms = 15 s.
+///
+/// The budget covers slow discs (cold antivirus scan of a 40 MB core binary) and
+/// slow Android devices, while the wait loop below still gives up the instant the
+/// child process dies — so a dead core costs milliseconds, not the whole budget.
+const CONTROLLER_BOOT_ATTEMPTS: u32 = 60;
 const CONTROLLER_BOOT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Per-attempt subscription download budget. Panels behind slow edges need more
+/// than the 10 s controller timeout, but a hung TCP connect must not hang the UI.
+const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Redirect budget for a subscription download (short-link services chain 3-4).
+const SUBSCRIPTION_MAX_REDIRECTS: usize = 10;
+
+/// Verge-parity UA: almost every panel whitelists it and answers with the YAML.
+const SUBSCRIPTION_UA: &str = "clash-verge/v2.1.0";
+
+/// Fallback UA for panels that strictly match `clash.meta` and answer 400/403/
+/// 406/502 to anything else.
+const SUBSCRIPTION_UA_META: &str = "clash.meta/v1.19.0";
+
+/// Statuses that mean "the panel rejected our identity", not "the link is wrong".
+const UA_RETRY_STATUSES: [u16; 4] = [400, 403, 406, 502];
+
+/// Error shown when the subscription URL answers with a web page.
+const HTML_SUBSCRIPTION_ERROR: &str =
+    "订阅地址返回了 HTML 网页而非 Clash 配置，请检查订阅链接或是否需要开启代理后重试";
 
 /// Lock a mutex, recovering the value if another thread panicked while holding it.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -87,6 +114,10 @@ struct SubscriptionMeta {
     /// this flag a refresh whose response omits the header would silently zero
     /// the quota the UI is already showing.
     userinfo_present: bool,
+    /// Filename advertised by `content-disposition`. Panels send a human name
+    /// (`My Provider.yaml`), which is far better than "本地配置" when the user
+    /// imports a subscription without typing one.
+    file_name: Option<String>,
 }
 
 /// Capture `subscription-userinfo` / `profile-web-page-url` from a response.
@@ -109,7 +140,52 @@ fn capture_subscription_meta(headers: &reqwest::header::HeaderMap) -> Subscripti
         }
     }
 
+    // `content-disposition: attachment; filename="Provider.yaml"` — the only
+    // place a panel tells us what the subscription is called.
+    if let Some(raw) = header_value(headers, "content-disposition") {
+        meta.file_name = filename_from_content_disposition(&raw);
+    }
+
     meta
+}
+
+/// Pull the filename out of a `content-disposition` header.
+///
+/// Handles both the plain form (`filename="Provider.yaml"`) and RFC 5987
+/// (`filename*=UTF-8''Provider.yaml`), and drops the `.yaml`/`.yml`/`.txt`
+/// suffix because the result is used directly as a profile name.
+fn filename_from_content_disposition(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+
+    let value = if let Some(idx) = lower.find("filename*=") {
+        let rest = raw[idx + "filename*=".len()..].trim();
+        let rest = rest.split(';').next().unwrap_or(rest);
+        // `UTF-8''name` — drop the charset/language prefix.
+        let rest = rest.rsplit_once("''").map(|(_, name)| name).unwrap_or(rest);
+        percent_decode(rest.trim().trim_matches('"'))
+    } else if let Some(idx) = lower.find("filename=") {
+        let rest = raw[idx + "filename=".len()..].trim();
+        let rest = rest.split(';').next().unwrap_or(rest);
+        percent_decode(rest.trim().trim_matches('"'))
+    } else {
+        return None;
+    };
+
+    let name = value.trim();
+    if name.is_empty() {
+        return None;
+    }
+
+    let stem = name
+        .trim_end_matches(".yaml")
+        .trim_end_matches(".yml")
+        .trim_end_matches(".txt")
+        .trim();
+    if stem.is_empty() {
+        return None;
+    }
+
+    Some(stem.to_string())
 }
 
 fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
@@ -117,6 +193,814 @@ fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Stri
         .get(name)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string)
+}
+
+/* ------------------------------------------------------------------------- *
+ * Subscription content: normalisation, Base64, share-link conversion
+ * ------------------------------------------------------------------------- */
+
+/// Keys that mark a YAML document as a Clash/Mihomo config. Any one of them is
+/// enough: some providers ship only `proxy-providers`, some only `proxies`.
+const CLASH_MARKER_KEYS: [&str; 6] = [
+    "proxies",
+    "proxy-groups",
+    "proxy-providers",
+    "rules",
+    "port",
+    "mixed-port",
+];
+
+/// Share-link schemes a V2Ray/SS subscription may contain instead of Clash YAML.
+const SHARE_URI_SCHEMES: [&str; 6] = [
+    "ss://",
+    "vmess://",
+    "vless://",
+    "trojan://",
+    "hysteria2://",
+    "hy2://",
+];
+
+/// Name of the generated selector group.
+const GENERATED_PROXY_GROUP: &str = "PROXY";
+
+/// Name of the generated latency-tested group.
+const GENERATED_AUTO_GROUP: &str = "AUTO";
+
+/// Probe URL used by the generated `AUTO` group (`generate_204` answers fast and
+/// costs no bandwidth).
+const GENERATED_TEST_URL: &str = "http://www.gstatic.com/generate_204";
+
+/// Turn a downloaded subscription body into a Clash YAML document.
+///
+/// Real-world panels serve three different things under the same URL:
+///
+/// 1. plain Clash YAML (optionally with a UTF-8 BOM),
+/// 2. the same YAML wrapped in Base64 (all `clash.meta` "subscribe" exports),
+/// 3. a Base64 blob containing `ss://` / `vmess://` / `trojan://` share links.
+///
+/// All three are accepted; anything else (an HTML error page, a JSON API error)
+/// is rejected with an actionable Chinese message instead of being written to
+/// disk and blowing up the core at startup.
+fn normalize_subscription_yaml(raw: &str) -> Result<String, String> {
+    let text = trim_subscription_text(raw);
+    if text.is_empty() {
+        return Err("订阅内容为空".to_string());
+    }
+
+    // Cloudflare challenges, 404 pages and panel login walls all land here.
+    if looks_like_html(text) {
+        return Err(HTML_SUBSCRIPTION_ERROR.to_string());
+    }
+
+    // 1) Already a Clash config — the overwhelmingly common case.
+    if let Ok(map) = serde_yaml::from_str::<serde_yaml::Mapping>(text) {
+        if is_clash_like_mapping(&map) {
+            return Ok(text.to_string());
+        }
+    }
+
+    // 2) Base64-wrapped payload.
+    let decoded = base64_decode_candidates(text);
+    for candidate in &decoded {
+        if looks_like_html(candidate) {
+            continue;
+        }
+        if let Ok(map) = serde_yaml::from_str::<serde_yaml::Mapping>(candidate) {
+            if is_clash_like_mapping(&map) {
+                return Ok(candidate.trim().to_string());
+            }
+        }
+    }
+
+    // 3) Share links, plain or Base64-wrapped → generate a Clash config.
+    if contains_share_uri(text) {
+        return build_clash_yaml_from_share_links(text);
+    }
+    for candidate in &decoded {
+        if contains_share_uri(candidate) {
+            return build_clash_yaml_from_share_links(candidate);
+        }
+    }
+
+    // 4) Valid YAML but not a Clash document (e.g. a JSON error object).
+    if serde_yaml::from_str::<serde_yaml::Value>(text).is_ok() {
+        return Err(
+            "订阅内容不是 Clash 配置：缺少 proxies / proxy-groups / rules 等字段".to_string(),
+        );
+    }
+
+    Err("无法识别的订阅内容：既不是 Clash YAML，也不是 Base64 或节点分享链接".to_string())
+}
+
+/// Strip the UTF-8 BOM and surrounding whitespace.
+///
+/// Windows-native editors and some panels prepend `\u{feff}`, which makes
+/// `serde_yaml` fail on the first key and looks like a corrupt subscription.
+fn trim_subscription_text(raw: &str) -> &str {
+    raw.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+}
+
+/// Whether the body is a web page rather than a config document.
+fn looks_like_html(text: &str) -> bool {
+    let head: String = text.chars().take(512).collect::<String>().to_lowercase();
+    let head = head.trim_start();
+    ["<!doctype", "<html", "<head", "<body", "<?xml", "<!--"]
+        .iter()
+        .any(|needle| head.starts_with(needle))
+}
+
+fn is_clash_like_mapping(map: &serde_yaml::Mapping) -> bool {
+    map.keys().any(|key| match key {
+        serde_yaml::Value::String(name) => CLASH_MARKER_KEYS.contains(&name.as_str()),
+        _ => false,
+    })
+}
+
+/// Try every Base64 alphabet a subscription may use, de-duplicated.
+///
+/// Panels emit standard Base64, URL-safe Base64, with or without `=` padding,
+/// and frequently wrap the blob into 76-column lines.
+fn base64_decode_candidates(text: &str) -> Vec<String> {
+    let cleaned: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if cleaned.len() < 8 {
+        return Vec::new();
+    }
+    // Cheap pre-check: anything outside the alphabet is not Base64 at all.
+    if !cleaned
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '-' | '_' | '='))
+    {
+        return Vec::new();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        if let Ok(bytes) = engine.decode(cleaned.as_bytes()) {
+            if let Ok(decoded) = String::from_utf8(bytes) {
+                if !decoded.trim().is_empty() && !out.iter().any(|seen| seen == &decoded) {
+                    out.push(decoded);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// First successful Base64 decoding (used for `ss://` userinfo and `vmess://`).
+fn base64_decode_first(text: &str) -> Option<String> {
+    base64_decode_candidates(text).into_iter().next()
+}
+
+fn contains_share_uri(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    SHARE_URI_SCHEMES
+        .iter()
+        .any(|scheme| lower.contains(scheme))
+}
+
+/// Convert a list of share links into a complete, dependency-free Clash config.
+///
+/// The generated document carries no `GEOIP`/`GEOSITE` rules on purpose: those
+/// need `geoip.metadb`, and a subscription imported before the database exists
+/// would otherwise fail to load.
+fn build_clash_yaml_from_share_links(text: &str) -> Result<String, String> {
+    let mut proxies: Vec<serde_yaml::Mapping> = Vec::new();
+    let mut names: HashMap<String, u32> = HashMap::new();
+    let mut seen_links = 0usize;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+
+        // One link per line is the norm; tolerate space/tab separated lists.
+        for token in line.split(|ch: char| ch.is_whitespace() || ch == ',') {
+            let token = token.trim();
+            if !contains_share_uri(token) {
+                continue;
+            }
+            seen_links += 1;
+            let Some(mut proxy) = parse_share_link(token) else {
+                log::warn!("跳过无法解析的分享链接: {}", redact_link(token));
+                continue;
+            };
+
+            // Names are user-visible keys inside `proxy-groups`, so they must be
+            // unique even when a provider ships duplicated entries.
+            let base = proxy
+                .iter()
+                .find_map(|(key, value)| match (key, value) {
+                    (serde_yaml::Value::String(name), serde_yaml::Value::String(value))
+                        if name == "name" =>
+                    {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| format!("node-{}", proxies.len() + 1));
+
+            let counter = names.entry(base.clone()).or_insert(0);
+            *counter += 1;
+            let unique = if *counter == 1 {
+                base
+            } else {
+                format!("{base}-{}", *counter)
+            };
+            put(&mut proxy, "name", unique);
+            proxies.push(proxy);
+        }
+    }
+
+    if proxies.is_empty() {
+        return Err(if seen_links == 0 {
+            "订阅内容没有可识别的节点".to_string()
+        } else {
+            format!("订阅中的 {seen_links} 个节点分享链接都无法解析")
+        });
+    }
+
+    let proxy_names: Vec<serde_yaml::Value> = proxies
+        .iter()
+        .filter_map(|proxy| {
+            proxy
+                .iter()
+                .find(|(key, _)| matches!(key, serde_yaml::Value::String(name) if name == "name"))
+                .map(|(_, value)| value.clone())
+        })
+        .collect();
+
+    let proxy_values: Vec<serde_yaml::Value> = proxies
+        .into_iter()
+        .map(serde_yaml::Value::Mapping)
+        .collect();
+
+    // `PROXY` selects between the auto group and every single node; `AUTO`
+    // url-tests the whole pool so "just works" is the default behaviour.
+    let mut select_group = serde_yaml::Mapping::new();
+    put(&mut select_group, "name", GENERATED_PROXY_GROUP);
+    put(&mut select_group, "type", "select");
+    let mut select_members = vec![serde_yaml::Value::String(
+        GENERATED_AUTO_GROUP.to_string(),
+    )];
+    select_members.extend(proxy_names.iter().cloned());
+    put(
+        &mut select_group,
+        "proxies",
+        serde_yaml::Value::Sequence(select_members),
+    );
+
+    let mut auto_group = serde_yaml::Mapping::new();
+    put(&mut auto_group, "name", GENERATED_AUTO_GROUP);
+    put(&mut auto_group, "type", "url-test");
+    put(&mut auto_group, "url", GENERATED_TEST_URL);
+    put(&mut auto_group, "interval", 300u64);
+    put(&mut auto_group, "tolerance", 50u64);
+    put(
+        &mut auto_group,
+        "proxies",
+        serde_yaml::Value::Sequence(proxy_names),
+    );
+
+    let rules: Vec<serde_yaml::Value> = [
+        "DOMAIN-SUFFIX,lan,DIRECT",
+        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+        "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "IP-CIDR6,::1/128,DIRECT,no-resolve",
+        "MATCH,PROXY",
+    ]
+    .iter()
+    .map(|rule| serde_yaml::Value::String((*rule).to_string()))
+    .collect();
+
+    let mut doc = serde_yaml::Mapping::new();
+    put(&mut doc, "mixed-port", 7890u64);
+    put(&mut doc, "allow-lan", false);
+    put(&mut doc, "mode", "rule");
+    put(&mut doc, "log-level", "info");
+    put(&mut doc, "proxies", serde_yaml::Value::Sequence(proxy_values));
+    put(
+        &mut doc,
+        "proxy-groups",
+        serde_yaml::Value::Sequence(vec![
+            serde_yaml::Value::Mapping(select_group),
+            serde_yaml::Value::Mapping(auto_group),
+        ]),
+    );
+    put(&mut doc, "rules", serde_yaml::Value::Sequence(rules));
+
+    serde_yaml::to_string(&doc).map_err(|err| format!("生成 Clash 配置失败: {err}"))
+}
+
+/// Never log a credential-bearing share link in full.
+fn redact_link(link: &str) -> String {
+    let visible: String = link.chars().take(24).collect();
+    format!("{visible}…")
+}
+
+/// Dispatch one share link to its scheme parser.
+fn parse_share_link(link: &str) -> Option<serde_yaml::Mapping> {
+    let lower = link.to_ascii_lowercase();
+    if lower.starts_with("ss://") {
+        parse_ss_link(link)
+    } else if lower.starts_with("vmess://") {
+        parse_vmess_link(link)
+    } else if lower.starts_with("vless://") {
+        parse_vless_link(link)
+    } else if lower.starts_with("trojan://") {
+        parse_trojan_link(link)
+    } else if lower.starts_with("hy2://") {
+        parse_hysteria2_link(link, "hy2://".len())
+    } else if lower.starts_with("hysteria2://") {
+        parse_hysteria2_link(link, "hysteria2://".len())
+    } else {
+        None
+    }
+}
+
+/// `ss://` accepts two layouts: SIP002 (`ss://BASE64(method:pass)@host:port`) and
+/// the legacy fully-Base64 form (`ss://BASE64(method:pass@host:port)`).
+fn parse_ss_link(link: &str) -> Option<serde_yaml::Mapping> {
+    let body = &link["ss://".len()..];
+    let (body, name) = split_fragment(body);
+    let body = body.split('?').next().unwrap_or(body);
+
+    let (userinfo, server, port) = match body.rfind('@') {
+        Some(at) => {
+            let userinfo = match base64_decode_first(&body[..at]) {
+                Some(decoded) if decoded.contains(':') => decoded,
+                _ => percent_decode(&body[..at]),
+            };
+            let (server, port) = split_host_port(&body[at + 1..])?;
+            (userinfo, server, port)
+        }
+        None => {
+            // Legacy: everything is one Base64 blob.
+            let decoded = base64_decode_first(body)?;
+            let at = decoded.rfind('@')?;
+            let (server, port) = split_host_port(&decoded[at + 1..])?;
+            (decoded[..at].to_string(), server, port)
+        }
+    };
+
+    let (cipher, password) = userinfo.split_once(':')?;
+    let cipher = cipher.trim();
+    if cipher.is_empty() {
+        return None;
+    }
+
+    let mut proxy = serde_yaml::Mapping::new();
+    put(&mut proxy, "name", proxy_display_name(name, "ss", &server, port));
+    put(&mut proxy, "type", "ss");
+    put(&mut proxy, "server", server);
+    put(&mut proxy, "port", u64::from(port));
+    put(&mut proxy, "cipher", cipher);
+    put(&mut proxy, "password", password);
+    put(&mut proxy, "udp", true);
+    Some(proxy)
+}
+
+/// `vmess://BASE64(JSON)` — every field is a string, `port` may be a number.
+fn parse_vmess_link(link: &str) -> Option<serde_yaml::Mapping> {
+    let body = &link["vmess://".len()..];
+    let body = body.split('#').next().unwrap_or(body).trim();
+    let json_text = base64_decode_first(body)?;
+    let value: serde_json::Value = serde_json::from_str(&json_text).ok()?;
+
+    let server = json_text_field(&value, "add")?;
+    let port = json_port_field(&value, "port")?;
+    let uuid = json_text_field(&value, "id")?;
+
+    let mut proxy = serde_yaml::Mapping::new();
+    put(
+        &mut proxy,
+        "name",
+        proxy_display_name(
+            json_text_field(&value, "ps"),
+            "vmess",
+            &server,
+            port,
+        ),
+    );
+    put(&mut proxy, "type", "vmess");
+    put(&mut proxy, "server", server);
+    put(&mut proxy, "port", u64::from(port));
+    put(&mut proxy, "uuid", uuid);
+    put(
+        &mut proxy,
+        "alterId",
+        json_port_field(&value, "aid").unwrap_or(0) as u64,
+    );
+    put(
+        &mut proxy,
+        "cipher",
+        json_text_field(&value, "scy").unwrap_or_else(|| "auto".to_string()),
+    );
+    put(&mut proxy, "udp", true);
+
+    let network = json_text_field(&value, "net")
+        .unwrap_or_else(|| "tcp".to_string())
+        .to_lowercase();
+    if network != "tcp" {
+        put(&mut proxy, "network", network.clone());
+    }
+    if matches!(network.as_str(), "ws" | "httpupgrade") {
+        apply_ws_options(
+            &mut proxy,
+            json_text_field(&value, "path").as_deref(),
+            json_text_field(&value, "host").as_deref(),
+        );
+    }
+
+    let tls = json_text_field(&value, "tls").unwrap_or_default().to_lowercase();
+    if tls == "tls" || tls == "reality" {
+        put(&mut proxy, "tls", true);
+        if let Some(sni) = json_text_field(&value, "sni")
+            .or_else(|| json_text_field(&value, "host"))
+            .filter(|value| !value.trim().is_empty())
+        {
+            put(&mut proxy, "servername", sni);
+        }
+    }
+
+    Some(proxy)
+}
+
+fn parse_vless_link(link: &str) -> Option<serde_yaml::Mapping> {
+    let (userinfo, server, port, name, query) = split_authority_link(link, "vless://".len())?;
+    let uuid = percent_decode(&userinfo);
+    if uuid.trim().is_empty() {
+        return None;
+    }
+
+    let mut proxy = serde_yaml::Mapping::new();
+    put(&mut proxy, "name", proxy_display_name(name, "vless", &server, port));
+    put(&mut proxy, "type", "vless");
+    put(&mut proxy, "server", server);
+    put(&mut proxy, "port", u64::from(port));
+    put(&mut proxy, "uuid", uuid.trim().to_string());
+    put(&mut proxy, "udp", true);
+
+    let security = query.get("security").cloned().unwrap_or_default();
+    if security.eq_ignore_ascii_case("tls") || security.eq_ignore_ascii_case("reality") {
+        put(&mut proxy, "tls", true);
+        if let Some(sni) = query
+            .get("sni")
+            .or_else(|| query.get("peer"))
+            .or_else(|| query.get("host"))
+            .filter(|value| !value.trim().is_empty())
+        {
+            put(&mut proxy, "servername", sni.clone());
+        }
+    }
+    if let Some(flow) = query.get("flow").filter(|value| !value.trim().is_empty()) {
+        put(&mut proxy, "flow", flow.clone());
+    }
+
+    let network = query
+        .get("type")
+        .cloned()
+        .unwrap_or_else(|| "tcp".to_string())
+        .to_lowercase();
+    if network != "tcp" {
+        put(&mut proxy, "network", network.clone());
+    }
+    if matches!(network.as_str(), "ws" | "httpupgrade") {
+        apply_ws_options(
+            &mut proxy,
+            query.get("path").map(String::as_str),
+            query.get("host").map(String::as_str),
+        );
+    }
+
+    Some(proxy)
+}
+
+fn parse_trojan_link(link: &str) -> Option<serde_yaml::Mapping> {
+    let (userinfo, server, port, name, query) = split_authority_link(link, "trojan://".len())?;
+    let password = percent_decode(&userinfo);
+    if password.trim().is_empty() {
+        return None;
+    }
+
+    let mut proxy = serde_yaml::Mapping::new();
+    put(
+        &mut proxy,
+        "name",
+        proxy_display_name(name, "trojan", &server, port),
+    );
+    put(&mut proxy, "type", "trojan");
+    put(&mut proxy, "server", server);
+    put(&mut proxy, "port", u64::from(port));
+    put(&mut proxy, "password", password);
+    put(&mut proxy, "udp", true);
+
+    if let Some(sni) = query
+        .get("sni")
+        .or_else(|| query.get("peer"))
+        .or_else(|| query.get("host"))
+        .filter(|value| !value.trim().is_empty())
+    {
+        put(&mut proxy, "sni", sni.clone());
+    }
+    if query_flag(&query, "allowinsecure") || query_flag(&query, "insecure") {
+        put(&mut proxy, "skip-cert-verify", true);
+    }
+
+    let network = query
+        .get("type")
+        .cloned()
+        .unwrap_or_else(|| "tcp".to_string())
+        .to_lowercase();
+    if matches!(network.as_str(), "ws" | "httpupgrade") {
+        put(&mut proxy, "network", network);
+        apply_ws_options(
+            &mut proxy,
+            query.get("path").map(String::as_str),
+            query.get("host").map(String::as_str),
+        );
+    }
+
+    Some(proxy)
+}
+
+/// `hysteria2://password@host:port?sni=…&insecure=1#name`
+fn parse_hysteria2_link(link: &str, scheme_len: usize) -> Option<serde_yaml::Mapping> {
+    let (userinfo, server, port, name, query) = split_authority_link(link, scheme_len)?;
+    let password = percent_decode(&userinfo);
+
+    let mut proxy = serde_yaml::Mapping::new();
+    put(
+        &mut proxy,
+        "name",
+        proxy_display_name(name, "hysteria2", &server, port),
+    );
+    put(&mut proxy, "type", "hysteria2");
+    put(&mut proxy, "server", server);
+    put(&mut proxy, "port", u64::from(port));
+    if !password.trim().is_empty() {
+        put(&mut proxy, "password", password);
+    }
+
+    if let Some(sni) = query
+        .get("sni")
+        .or_else(|| query.get("peer"))
+        .filter(|value| !value.trim().is_empty())
+    {
+        put(&mut proxy, "sni", sni.clone());
+    }
+    if query_flag(&query, "insecure") || query_flag(&query, "allowinsecure") {
+        put(&mut proxy, "skip-cert-verify", true);
+    }
+
+    Some(proxy)
+}
+
+/// Split `userinfo@host:port?query#fragment` (already past the scheme).
+fn split_authority_link(
+    link: &str,
+    scheme_len: usize,
+) -> Option<(String, String, u16, Option<String>, HashMap<String, String>)> {
+    let body = &link[scheme_len..];
+    let (body, name) = split_fragment(body);
+    let (body, query) = match body.find('?') {
+        Some(idx) => (&body[..idx], parse_query(&body[idx + 1..])),
+        None => (body, HashMap::new()),
+    };
+
+    let at = body.rfind('@')?;
+    let userinfo = body[..at].to_string();
+    let (server, port) = split_host_port(&body[at + 1..])?;
+
+    Some((userinfo, server, port, name, query))
+}
+
+fn proxy_display_name(
+    candidate: Option<String>,
+    kind: &str,
+    server: &str,
+    port: u16,
+) -> String {
+    candidate
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| format!("{kind}-{server}-{port}"))
+}
+
+fn apply_ws_options(
+    proxy: &mut serde_yaml::Mapping,
+    path: Option<&str>,
+    host: Option<&str>,
+) {
+    let path = path.map(str::trim).filter(|value| !value.is_empty()).unwrap_or("/");
+
+    let mut ws = serde_yaml::Mapping::new();
+    put(&mut ws, "path", path);
+    if let Some(host) = host.map(str::trim).filter(|value| !value.is_empty()) {
+        let mut headers = serde_yaml::Mapping::new();
+        put(&mut headers, "Host", host);
+        put(&mut ws, "headers", serde_yaml::Value::Mapping(headers));
+    }
+
+    put(proxy, "ws-opts", serde_yaml::Value::Mapping(ws));
+}
+
+fn put<V: Into<serde_yaml::Value>>(map: &mut serde_yaml::Mapping, key: &str, value: V) {
+    map.insert(serde_yaml::Value::String(key.to_string()), value.into());
+}
+
+/// `#fragment` is the display name; everything after `#` is percent-encoded.
+fn split_fragment(input: &str) -> (&str, Option<String>) {
+    match input.find('#') {
+        Some(idx) => (&input[..idx], Some(percent_decode(&input[idx + 1..]))),
+        None => (input, None),
+    }
+}
+
+/// `a=1&b=2` → lowercase-key map with percent-decoded values.
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = match pair.find('=') {
+            Some(idx) => (&pair[..idx], &pair[idx + 1..]),
+            None => (pair, ""),
+        };
+        out.insert(percent_decode(key).to_lowercase(), percent_decode(value));
+    }
+    out
+}
+
+fn query_flag(query: &HashMap<String, String>, key: &str) -> bool {
+    matches!(
+        query.get(key).map(|value| value.trim().to_lowercase()),
+        Some(value) if value == "1" || value == "true" || value == "yes"
+    )
+}
+
+/// `host:port`, also handling the bracketed IPv6 form `[::1]:443`.
+fn split_host_port(input: &str) -> Option<(String, u16)> {
+    let input = input.trim().trim_end_matches('/');
+
+    let (server, port_text) = if let Some(rest) = input.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let tail = rest[end + 1..].strip_prefix(':')?;
+        (&rest[..end], tail)
+    } else {
+        let idx = input.rfind(':')?;
+        (&input[..idx], &input[idx + 1..])
+    };
+
+    let port: u16 = port_text.trim().parse().ok()?;
+    if server.trim().is_empty() || port == 0 {
+        return None;
+    }
+
+    Some((server.trim().to_string(), port))
+}
+
+/// Percent-decode a URI component (`%E8%8A%82` → `节`); invalid escapes are kept
+/// verbatim instead of failing the whole node.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn json_text_field(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|field| match field {
+            serde_json::Value::String(text) => Some(text.trim().to_string()),
+            serde_json::Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+}
+
+/// Vmess JSON encodes ports as either `"443"` or `443`.
+fn json_port_field(value: &serde_json::Value, key: &str) -> Option<u16> {
+    let field = value.get(key)?;
+    match field {
+        serde_json::Value::Number(number) => number.as_u64().and_then(|port| u16::try_from(port).ok()),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Subscription download: resilient multi-strategy fetcher
+ * ------------------------------------------------------------------------- */
+
+/// Network path used by one download attempt.
+///
+/// The three routes exist because subscription failures are almost always about
+/// *reachability*, and each failure mode needs a different exit: a stale OS
+/// system proxy, a panel only reachable through the tunnel we already run, or a
+/// plain direct connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubscriptionRoute {
+    /// Default client behaviour: honour `HTTP(S)_PROXY` and the OS system proxy.
+    SystemProxy,
+    /// Tunnel through our own mixed inbound (`127.0.0.1:<mixed_port>`).
+    LocalCore(u16),
+    /// Ignore every proxy setting.
+    Direct,
+}
+
+impl SubscriptionRoute {
+    fn label(&self) -> String {
+        match self {
+            Self::SystemProxy => "系统代理".to_string(),
+            Self::LocalCore(port) => format!("本地内核 127.0.0.1:{port}"),
+            Self::Direct => "直连".to_string(),
+        }
+    }
+}
+
+/// Result of one download attempt.
+enum SubscriptionAttempt {
+    /// 2xx with a body.
+    Fetched {
+        body: String,
+        meta: SubscriptionMeta,
+    },
+    /// Non-2xx status, plus a short body excerpt for the diagnostics.
+    Http { status: u16, excerpt: String },
+    /// TLS/certificate failure — retried once with verification disabled.
+    Tls(String),
+    /// DNS, timeout, connection refused, …
+    Transport(String),
+}
+
+fn subscription_ua_label(user_agent: &str) -> &'static str {
+    if user_agent == SUBSCRIPTION_UA_META {
+        "clash.meta"
+    } else {
+        "clash-verge"
+    }
+}
+
+/// Whether a transport error is a TLS/certificate problem.
+///
+/// Self-signed panel certificates and MITM boxes produce wording like
+/// "invalid peer certificate", "certificate has expired", "tls handshake
+/// failure"; `reqwest` reports all of them as `is_connect()`.
+fn looks_like_tls_error(error: &reqwest::Error) -> bool {
+    let text = error.to_string().to_lowercase();
+    if ["certificate", "ssl", "tls", "handshake", "unknown issuer", "invalid peer"]
+        .iter()
+        .any(|needle| text.contains(needle))
+    {
+        return true;
+    }
+    error.is_connect() && text.contains("cert")
+}
+
+/// Concise transport diagnostic for the final error message.
+fn describe_subscription_error(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        format!("连接超时({}s)", SUBSCRIPTION_TIMEOUT.as_secs())
+    } else if error.is_connect() {
+        format!("无法连接: {error}")
+    } else if error.is_redirect() {
+        format!("重定向失败(超过 {SUBSCRIPTION_MAX_REDIRECTS} 次或跨域被拒绝): {error}")
+    } else if error.is_body() || error.is_decode() {
+        format!("响应解码失败(可能是压缩或编码问题): {error}")
+    } else if error.is_request() {
+        format!("请求失败: {error}")
+    } else {
+        error.to_string()
+    }
 }
 
 /* ------------------------------------------------------------------------- *
@@ -373,11 +1257,22 @@ impl AppState {
 
         let client = self.controller();
         let mut ready = false;
+        let mut exited_early = false;
+
         for _ in 0..CONTROLLER_BOOT_ATTEMPTS {
             if client.get_version().await.is_ok() {
                 ready = true;
                 break;
             }
+
+            // A core that died (bad config, occupied port, missing geo data) must
+            // fail fast: waiting out the full budget would end in a misleading
+            // "timeout" message while the real error is already recorded.
+            if !self.mihomo.is_running() {
+                exited_early = true;
+                break;
+            }
+
             tokio::time::sleep(CONTROLLER_BOOT_INTERVAL).await;
         }
 
@@ -390,17 +1285,29 @@ impl AppState {
                     log::warn!("启用系统代理失败: {err}");
                 }
             }
-        } else {
-            let waited_seconds = u64::from(CONTROLLER_BOOT_ATTEMPTS)
-                * CONTROLLER_BOOT_INTERVAL.as_millis() as u64
-                / 1_000;
-            self.mihomo.set_last_error(format!(
-                "内核已启动，但控制端口 {} 在 {} 秒内未就绪",
-                settings.controller_port, waited_seconds
-            ));
+            return Ok(self.mihomo.status(&controller_url));
         }
 
-        Ok(self.mihomo.status(&controller_url))
+        let waited_seconds = u64::from(CONTROLLER_BOOT_ATTEMPTS)
+            * CONTROLLER_BOOT_INTERVAL.as_millis() as u64
+            / 1_000;
+
+        let message = if exited_early {
+            self.mihomo
+                .last_error()
+                .unwrap_or_else(|| "Mihomo 内核启动后意外退出".to_string())
+        } else {
+            format!(
+                "内核已启动，但控制端口 {} 在 {} 秒内未就绪（可能被防火墙拦截或端口被占用）",
+                settings.controller_port, waited_seconds
+            )
+        };
+
+        // Record *and* return: the frontend shows the returned text as a toast and
+        // the status banner reads `last_error`, so both must carry the same reason.
+        self.mihomo.set_last_error(message.clone());
+        log::error!("内核启动失败: {message}");
+        Err(message)
     }
 
     pub async fn stop_core(&self) -> Result<CoreStatus, String> {
@@ -543,44 +1450,218 @@ impl AppState {
         lock(&self.profiles).clone()
     }
 
+    /// Download a subscription body with the full retry ladder.
+    ///
+    /// Strategy order (first usable 2xx wins):
+    ///
+    /// 1. system/default client — honours the OS system proxy, 25 s, 10 redirects;
+    /// 2. our own mixed inbound (`127.0.0.1:<mixed_port>`) when the core runs;
+    /// 3. a `no_proxy()` direct client — the escape hatch for a **broken or stale
+    ///    system proxy**, which is the single most common cause of "订阅下载失败";
+    /// 4. any attempt that answered 400/403/406/502 is retried with
+    ///    `clash.meta/v1.19.0`, because some panels strictly match that UA;
+    /// 5. any attempt that failed on TLS/certificate is retried with
+    ///    `danger_accept_invalid_certs(true)` (self-signed panel certificates).
+    ///
+    /// Every attempt contributes one line of diagnostics, so an exhausted ladder
+    /// returns a message that names the actual cause instead of "下载失败".
+    async fn fetch_subscription_text(
+        &self,
+        url: &str,
+    ) -> Result<(String, SubscriptionMeta), String> {
+        let target = url.trim().trim_matches('"').trim();
+        if target.is_empty() {
+            return Err("订阅地址不能为空".to_string());
+        }
+
+        let scheme = target.to_ascii_lowercase();
+        if !(scheme.starts_with("http://") || scheme.starts_with("https://")) {
+            return Err(format!(
+                "订阅地址必须以 http:// 或 https:// 开头，当前填写的是「{target}」"
+            ));
+        }
+
+        let mixed_port = self.settings_snapshot().mixed_port;
+        let mut routes = vec![SubscriptionRoute::SystemProxy];
+        if self.mihomo.is_running() {
+            routes.push(SubscriptionRoute::LocalCore(mixed_port));
+        }
+        // Direct is always tried: it is the only route that survives a stale
+        // `HTTP_PROXY` left behind by a crashed session.
+        routes.push(SubscriptionRoute::Direct);
+
+        let mut diagnostics: Vec<String> = Vec::new();
+        let mut attempts = 0u32;
+
+        for route in routes {
+            let mut user_agent = SUBSCRIPTION_UA;
+            let mut accept_invalid_certs = false;
+            let mut retried_with_meta_ua = false;
+
+            loop {
+                attempts += 1;
+
+                let mut variant = format!("{} + UA {}", route.label(), subscription_ua_label(user_agent));
+                if accept_invalid_certs {
+                    variant.push_str(" + 跳过证书校验");
+                }
+
+                match self
+                    .subscription_attempt(target, route, user_agent, accept_invalid_certs)
+                    .await
+                {
+                    SubscriptionAttempt::Fetched { body, meta } => {
+                        if body.trim().is_empty() {
+                            diagnostics.push(format!("{variant}: 响应为空"));
+                            break;
+                        }
+                        log::info!(
+                            "订阅下载成功（{}，{} 字节，UA {}）",
+                            route.label(),
+                            body.len(),
+                            subscription_ua_label(user_agent)
+                        );
+                        return Ok((body, meta));
+                    }
+                    SubscriptionAttempt::Http { status, excerpt } => {
+                        if excerpt.is_empty() {
+                            diagnostics.push(format!("{variant}: HTTP {status}"));
+                        } else {
+                            diagnostics.push(format!("{variant}: HTTP {status} — {excerpt}"));
+                        }
+
+                        // The panel rejected our identity, not our URL.
+                        if UA_RETRY_STATUSES.contains(&status) && !retried_with_meta_ua {
+                            retried_with_meta_ua = true;
+                            user_agent = SUBSCRIPTION_UA_META;
+                            continue;
+                        }
+                        break;
+                    }
+                    SubscriptionAttempt::Tls(message) => {
+                        diagnostics.push(format!("{variant}: 证书校验失败 — {message}"));
+                        if !accept_invalid_certs {
+                            accept_invalid_certs = true;
+                            continue;
+                        }
+                        break;
+                    }
+                    SubscriptionAttempt::Transport(message) => {
+                        diagnostics.push(format!("{variant}: {message}"));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let detail = if diagnostics.is_empty() {
+            "没有可用的下载方式".to_string()
+        } else {
+            diagnostics.join("；")
+        };
+
+        Err(format!("下载订阅失败（共尝试 {attempts} 次）：{detail}"))
+    }
+
+    /// One attempt: build the client for `route` and perform the GET.
+    async fn subscription_attempt(
+        &self,
+        url: &str,
+        route: SubscriptionRoute,
+        user_agent: &str,
+        accept_invalid_certs: bool,
+    ) -> SubscriptionAttempt {
+        let mut builder = reqwest::Client::builder()
+            .timeout(SUBSCRIPTION_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::limited(SUBSCRIPTION_MAX_REDIRECTS));
+
+        if accept_invalid_certs {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+
+        builder = match route {
+            // Leave the proxy configuration untouched: reqwest then follows
+            // `HTTP(S)_PROXY` and the OS system proxy.
+            SubscriptionRoute::SystemProxy => builder,
+            SubscriptionRoute::LocalCore(port) => {
+                match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
+                    Ok(proxy) => builder.proxy(proxy),
+                    Err(err) => {
+                        return SubscriptionAttempt::Transport(format!(
+                            "构建本地代理失败(127.0.0.1:{port}): {err}"
+                        ))
+                    }
+                }
+            }
+            SubscriptionRoute::Direct => builder.no_proxy(),
+        };
+
+        let client = match builder.build() {
+            Ok(client) => client,
+            Err(err) => {
+                return SubscriptionAttempt::Transport(format!("构建 HTTP 客户端失败: {err}"))
+            }
+        };
+
+        let response = match client
+            .get(url)
+            .header(reqwest::header::USER_AGENT, user_agent)
+            .header(reqwest::header::ACCEPT, "*/*")
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                if looks_like_tls_error(&err) {
+                    return SubscriptionAttempt::Tls(err.to_string());
+                }
+                return SubscriptionAttempt::Transport(describe_subscription_error(&err));
+            }
+        };
+
+        let status = response.status();
+        // Headers must be read before the body is consumed.
+        let meta = capture_subscription_meta(response.headers());
+
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(err) => {
+                return SubscriptionAttempt::Transport(format!("读取响应内容失败: {err}"))
+            }
+        };
+
+        if !status.is_success() {
+            let excerpt: String = body.chars().take(160).collect();
+            return SubscriptionAttempt::Http {
+                status: status.as_u16(),
+                excerpt: excerpt.split_whitespace().collect::<Vec<_>>().join(" "),
+            };
+        }
+
+        SubscriptionAttempt::Fetched { body, meta }
+    }
+
     pub async fn import_profile_url(
         &self,
         name: String,
         url: String,
     ) -> Result<ProfileItem, String> {
-        let target = url.trim();
-        if target.is_empty() {
-            return Err("订阅地址不能为空".to_string());
-        }
+        let (body, meta) = self.fetch_subscription_text(&url).await?;
+        let yaml = normalize_subscription_yaml(&body)?;
 
-        // Fetch direct: the core may not be running yet, and routing a
-        // subscription download through the core would be circular.
-        let response = controller::shared_client()
-            .get(target)
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|err| format!("下载订阅失败: {err}"))?;
+        // A panel-provided filename beats "本地配置" when the user typed nothing.
+        let display_name = if name.trim().is_empty() {
+            meta.file_name.clone().unwrap_or_default()
+        } else {
+            name
+        };
 
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("下载订阅失败: HTTP {status}"));
-        }
-
-        // Verge/Nyanpasu parity: the quota lives in a response header, not in the
-        // YAML, so it has to be captured before the body is consumed.
-        let meta = capture_subscription_meta(response.headers());
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| format!("读取订阅内容失败: {err}"))?;
-
-        if body.trim().is_empty() {
-            return Err("订阅内容为空".to_string());
-        }
-
-        self.import_profile_yaml_inner(name, body, Some(target.to_string()), meta)
+        self.import_profile_yaml_inner(
+            display_name,
+            yaml,
+            Some(url.trim().to_string()),
+            meta,
+        )
     }
 
     pub async fn import_profile_yaml(
@@ -673,34 +1754,18 @@ impl AppState {
             .map(str::to_string)
             .ok_or_else(|| format!("配置「{}」是本地 YAML，没有可更新的订阅地址", profile.name))?;
 
-        let response = controller::shared_client()
-            .get(&url)
-            .timeout(Duration::from_secs(30))
-            .send()
+        let (body, meta) = self
+            .fetch_subscription_text(&url)
             .await
             .map_err(|err| format!("更新订阅失败({}): {err}", profile.name))?;
 
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("更新订阅失败({}): HTTP {status}", profile.name));
-        }
+        // Same normalisation as a first-time import, so a provider that switched
+        // to Base64 or share links keeps refreshing instead of erroring out.
+        let yaml = normalize_subscription_yaml(&body)
+            .map_err(|err| format!("更新订阅失败({}): {err}", profile.name))?;
 
-        let meta = capture_subscription_meta(response.headers());
-
-        let body = response
-            .text()
-            .await
-            .map_err(|err| format!("读取订阅内容失败({}): {err}", profile.name))?;
-
-        let yaml = body.trim();
-        if yaml.is_empty() {
-            return Err(format!("订阅内容为空({})", profile.name));
-        }
-        serde_yaml::from_str::<serde_yaml::Value>(yaml)
-            .map_err(|err| format!("订阅内容不是合法 YAML({}): {err}", profile.name))?;
-
-        self.config.write_profile_yaml(&id, yaml)?;
-        let (node_count, rule_count) = ConfigManager::analyze_profile_yaml(yaml);
+        self.config.write_profile_yaml(&id, &yaml)?;
+        let (node_count, rule_count) = ConfigManager::analyze_profile_yaml(&yaml);
 
         let mut profiles = lock(&self.profiles).clone();
         let mut updated: Option<ProfileItem> = None;
@@ -1919,5 +2984,274 @@ mod tests {
             .await
             .expect("batch update")
             .is_empty());
+    }
+
+    /* -------------------- subscription normalisation -------------------- */
+
+    /// A minimal but complete Clash document (no GEOIP, so it loads anywhere).
+    const SAMPLE_CLASH_YAML: &str = "proxies:\n  - {name: n1, type: ss, server: a.example, port: 443, cipher: aes-128-gcm, password: p}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [n1]}\nrules:\n  - MATCH,PROXY\n";
+
+    /// Key lookup on a `serde_yaml::Mapping` (avoids depending on `Index`).
+    fn yaml_field<'a>(
+        map: &'a serde_yaml::Mapping,
+        key: &str,
+    ) -> Option<&'a serde_yaml::Value> {
+        map.iter()
+            .find(|(candidate, _)| {
+                matches!(candidate, serde_yaml::Value::String(name) if name == key)
+            })
+            .map(|(_, value)| value)
+    }
+
+    fn yaml_str(value: &serde_yaml::Value) -> Option<&str> {
+        match value {
+            serde_yaml::Value::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    fn yaml_mapping(value: &serde_yaml::Value) -> &serde_yaml::Mapping {
+        match value {
+            serde_yaml::Value::Mapping(map) => map,
+            other => panic!("expected a mapping, got {other:?}"),
+        }
+    }
+
+    fn yaml_sequence(value: &serde_yaml::Value) -> &Vec<serde_yaml::Value> {
+        match value {
+            serde_yaml::Value::Sequence(items) => items,
+            other => panic!("expected a sequence, got {other:?}"),
+        }
+    }
+
+    /// Names of every node in a generated config.
+    fn proxy_names(doc: &serde_yaml::Mapping) -> Vec<String> {
+        yaml_field(doc, "proxies")
+            .map(yaml_sequence)
+            .expect("proxies list")
+            .iter()
+            .map(|proxy| {
+                yaml_field(yaml_mapping(proxy), "name")
+                    .and_then(yaml_str)
+                    .expect("every node has a name")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn normalize_accepts_direct_clash_yaml_with_bom() {
+        let raw = format!("\u{feff}{SAMPLE_CLASH_YAML}");
+        let normalized = normalize_subscription_yaml(&raw).expect("BOM-prefixed Clash YAML");
+
+        assert!(
+            !normalized.contains('\u{feff}'),
+            "the BOM must be stripped, not written to disk"
+        );
+        let doc: serde_yaml::Mapping = serde_yaml::from_str(&normalized).expect("valid YAML");
+        assert!(yaml_field(&doc, "proxies").is_some());
+        assert!(yaml_field(&doc, "proxy-groups").is_some());
+        assert!(normalized.contains("MATCH,PROXY"));
+
+        // Leading newlines/spaces around the BOM are tolerated too.
+        let padded = format!("\n  \u{feff}{SAMPLE_CLASH_YAML}\n\n");
+        assert!(normalize_subscription_yaml(&padded).is_ok());
+    }
+
+    #[test]
+    fn normalize_decodes_base64_wrapped_clash_yaml() {
+        // Base64 with 76-column wrapping, the way panels emit it.
+        let encoded = STANDARD.encode(SAMPLE_CLASH_YAML.as_bytes());
+        let wrapped = encoded
+            .as_bytes()
+            .chunks(76)
+            .map(|chunk| String::from_utf8_lossy(chunk).to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let normalized = normalize_subscription_yaml(&wrapped).expect("Base64 Clash YAML");
+        let doc: serde_yaml::Mapping = serde_yaml::from_str(&normalized).expect("valid YAML");
+        assert_eq!(proxy_names(&doc), vec!["n1".to_string()]);
+        assert!(yaml_field(&doc, "rules").is_some());
+
+        // Unpadded / URL-safe alphabets must decode as well.
+        let unpadded = STANDARD_NO_PAD
+            .encode(SAMPLE_CLASH_YAML.as_bytes())
+            .replace('+', "-")
+            .replace('/', "_");
+        assert!(normalize_subscription_yaml(&unpadded).is_ok());
+    }
+
+    #[test]
+    fn normalize_converts_base64_share_links_into_a_clash_config() {
+        let ss = format!(
+            "ss://{}@ss.example.com:8388#SS%20Node",
+            STANDARD.encode("aes-128-gcm:s3cret")
+        );
+        let trojan =
+            "trojan://s3cret@tj.example.com:443?sni=tj.example.com&allowInsecure=1#Trojan".to_string();
+        let vmess_json = serde_json::json!({
+            "v": "2",
+            "ps": "VM Node",
+            "add": "vm.example.com",
+            "port": "443",
+            "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+            "aid": "0",
+            "net": "ws",
+            "path": "/ws",
+            "host": "vm.example.com",
+            "tls": "tls"
+        });
+        let vmess = format!("vmess://{}", STANDARD.encode(vmess_json.to_string()));
+
+        let joined = [ss, trojan, vmess].join("\n");
+        let wrapped = STANDARD.encode(joined.as_bytes());
+
+        // Both a plain link list and its Base64 form must produce a config.
+        for input in [joined, wrapped] {
+            let yaml = normalize_subscription_yaml(&input).expect("share links");
+            let doc: serde_yaml::Mapping =
+                serde_yaml::from_str(&yaml).expect("generated config parses");
+
+            let proxies = yaml_field(&doc, "proxies")
+                .map(yaml_sequence)
+                .expect("proxies list");
+            assert_eq!(proxies.len(), 3, "all three links must be converted");
+
+            let kinds: Vec<&str> = proxies
+                .iter()
+                .filter_map(|proxy| yaml_field(yaml_mapping(proxy), "type").and_then(yaml_str))
+                .collect();
+            assert!(kinds.contains(&"ss"));
+            assert!(kinds.contains(&"trojan"));
+            assert!(kinds.contains(&"vmess"));
+
+            let names = proxy_names(&doc);
+            assert!(names.contains(&"SS Node".to_string()), "percent-decoded name: {names:?}");
+            assert!(names.contains(&"Trojan".to_string()), "fragment name: {names:?}");
+            assert!(names.contains(&"VM Node".to_string()), "vmess `ps` name: {names:?}");
+
+            // PROXY (select) must exist and offer AUTO first.
+            let groups = yaml_field(&doc, "proxy-groups")
+                .map(yaml_sequence)
+                .expect("proxy-groups list");
+            let proxy_group = yaml_mapping(&groups[0]);
+            assert_eq!(
+                yaml_field(proxy_group, "name").and_then(yaml_str),
+                Some("PROXY")
+            );
+            assert_eq!(
+                yaml_field(proxy_group, "type").and_then(yaml_str),
+                Some("select")
+            );
+            let members = yaml_field(proxy_group, "proxies")
+                .map(yaml_sequence)
+                .expect("PROXY members");
+            assert_eq!(members.first().and_then(yaml_str), Some("AUTO"));
+
+            let auto_group = yaml_mapping(&groups[1]);
+            assert_eq!(
+                yaml_field(auto_group, "type").and_then(yaml_str),
+                Some("url-test")
+            );
+            assert_eq!(
+                yaml_field(auto_group, "name").and_then(yaml_str),
+                Some("AUTO")
+            );
+
+            // Rules must not depend on geoip.metadb / geosite.dat.
+            let rules: Vec<&str> = yaml_field(&doc, "rules")
+                .map(yaml_sequence)
+                .expect("rules list")
+                .iter()
+                .filter_map(yaml_str)
+                .collect();
+            assert!(rules.iter().any(|rule| *rule == "MATCH,PROXY"));
+            assert!(
+                !rules
+                    .iter()
+                    .any(|rule| rule.starts_with("GEOIP") || rule.starts_with("GEOSITE")),
+                "generated rules must stay dependency free: {rules:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_rejects_html_error_pages() {
+        let html = "<!DOCTYPE html>\n<html><head><title>Just a moment...</title></head>\
+                    <body>Cloudflare</body></html>";
+        let err = normalize_subscription_yaml(html).expect_err("HTML must be rejected");
+        assert_eq!(
+            err, HTML_SUBSCRIPTION_ERROR,
+            "the message must tell the user what to do"
+        );
+
+        // A page without a doctype is still a page.
+        let bare = "<html><body>404 Not Found</body></html>";
+        assert!(normalize_subscription_yaml(bare).is_err());
+    }
+
+    #[test]
+    fn normalize_rejects_junk_and_empty_bodies() {
+        assert!(normalize_subscription_yaml("").is_err());
+        assert!(normalize_subscription_yaml("  \n\t ").is_err());
+
+        // Valid YAML, but not a Clash document.
+        let err = normalize_subscription_yaml("error: invalid token\ncode: 401")
+            .expect_err("non-Clash YAML must be rejected");
+        assert!(err.contains("Clash"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn content_disposition_filename_names_the_profile() {
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=\"Provider.yaml\"").as_deref(),
+            Some("Provider")
+        );
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename=plain.yml").as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            filename_from_content_disposition("attachment; filename*=UTF-8''%E8%8A%82%E7%82%B9.yaml")
+                .as_deref(),
+            Some("节点"),
+            "RFC 5987 filenames are percent-decoded"
+        );
+        assert_eq!(
+            filename_from_content_disposition("attachment").as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn subscription_meta_keeps_the_content_disposition_name() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "content-disposition",
+            reqwest::header::HeaderValue::from_static("attachment; filename=\"Airport.yaml\""),
+        );
+
+        let meta = capture_subscription_meta(&headers);
+        assert_eq!(meta.file_name.as_deref(), Some("Airport"));
+        assert!(!meta.userinfo_present);
+    }
+
+    #[tokio::test]
+    async fn fetch_subscription_text_validates_the_url_before_any_request() {
+        let state = isolated_state("parity-subscribe-url");
+
+        let err = state
+            .fetch_subscription_text("   ")
+            .await
+            .expect_err("blank URL");
+        assert!(err.contains("不能为空"), "unexpected error: {err}");
+
+        // An `ss://` share link is a node, not a subscription endpoint.
+        let err = state
+            .fetch_subscription_text("  ss://abc@host:443#node  ")
+            .await
+            .expect_err("non-HTTP scheme");
+        assert!(err.contains("http://") && err.contains("https://"), "unexpected error: {err}");
     }
 }

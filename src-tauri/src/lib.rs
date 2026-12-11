@@ -38,10 +38,29 @@ pub fn run() {
         // store, the child process handle and the controller client.
         .manage(core::AppState::new())
         .setup(|app| {
+            use tauri::Manager;
+
+            // Tell the core engine where the bundler put `mihomo(.exe)`,
+            // `Country.mmdb`, `geoip.metadb`, ... Runs on every platform and is a
+            // no-op on Android, where no desktop child process exists at all.
+            match app.path().resource_dir() {
+                Ok(dir) => core::mihomo::register_resource_dir(dir),
+                Err(err) => log::warn!("无法解析资源目录，将回退到可执行文件同级目录: {err}"),
+            }
+
+            // v0.2.0 shipped a built-in profile whose `GEOIP,CN` rule forces the
+            // core to download a GeoIP database before it can start. Repair the
+            // file before anything reads it so an upgrade boots like a fresh
+            // install. Both calls are a few small file I/O ops: no `await` needed.
+            let config = core::config_manager::ConfigManager::new();
+            match config.upgrade_builtin_default_profile() {
+                Ok(true) => log::info!("内置默认配置已升级（已移除 GEOIP 启动依赖）"),
+                Ok(false) => {}
+                Err(err) => log::warn!("检查内置默认配置失败: {err}"),
+            }
+
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
-                use tauri::Manager;
-
                 // A tray that cannot be created is a startup failure: without it
                 // `close_to_tray` would leave a running process with no way back.
                 tray::setup_tray(app)?;

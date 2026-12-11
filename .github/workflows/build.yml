@@ -84,15 +84,47 @@ jobs:
             Write-Warning "Mihomo core download skipped: $($_.Exception.Message)"
           }
 
-      - name: Bundle the core into the installer (bundle.resources)
+      - name: Download Geo data (windows, best effort)
+        shell: pwsh
+        # A GEOIP rule needs these next to the core, otherwise the engine exits on
+        # first start. Rate limits / outages must never break the release.
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/resources | Out-Null
+          $jobs = @(
+            @{ Urls = @('https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.metadb'); Out = 'src-tauri/resources/geoip.metadb' },
+            @{ Urls = @(
+                 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/Country.mmdb',
+                 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/country.mmdb'
+               ); Out = 'src-tauri/resources/Country.mmdb' }
+          )
+          foreach ($job in $jobs) {
+            foreach ($url in $job.Urls) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $job.Out -MaximumRedirection 5 -Headers @{ 'User-Agent' = 'clash-app-proxy-ci' }
+                $size = (Get-Item $job.Out).Length
+                if ($size -lt 1024) { throw "downloaded file is suspiciously small ($size bytes)" }
+                Write-Host "Bundled geo data: $($job.Out) ($size bytes) <- $url"
+                break
+              } catch {
+                if (Test-Path $job.Out) { Remove-Item $job.Out -Force }
+                Write-Warning "geo data skipped ($url): $($_.Exception.Message)"
+              }
+            }
+          }
+
+      - name: Bundle the core + Geo data into the installer (bundle.resources)
         shell: pwsh
         continue-on-error: true
         run: |
-          if (Test-Path 'src-tauri/resources/mihomo.exe') {
-            node -e "const fs=require('fs');const p='src-tauri/tauri.conf.json';const c=JSON.parse(fs.readFileSync(p,'utf8'));c.bundle=c.bundle||{};const r=c.bundle.resources||[];if(!r.includes('resources/mihomo.exe'))r.push('resources/mihomo.exe');c.bundle.resources=r;fs.writeFileSync(p,JSON.stringify(c,null,2));console.log('bundle.resources =',JSON.stringify(r));"
-          } else {
-            Write-Warning 'No bundled core; the installer will rely on a user-provided Mihomo binary.'
+          $targets = @('resources/mihomo.exe', 'resources/geoip.metadb', 'resources/Country.mmdb')
+          $any = $false
+          foreach ($t in $targets) {
+            if (-not (Test-Path "src-tauri/$t")) { continue }
+            $any = $true
+            node -e "const fs=require('fs');const p='src-tauri/tauri.conf.json';const c=JSON.parse(fs.readFileSync(p,'utf8'));c.bundle=c.bundle||{};const r=c.bundle.resources||[];const t=process.argv[1];if(!r.includes(t))r.push(t);c.bundle.resources=r;fs.writeFileSync(p,JSON.stringify(c,null,2));console.log('bundle.resources =',JSON.stringify(r));" $t
           }
+          if (-not $any) { Write-Warning 'No bundled resources; the app will rely on user-provided files.' }
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile || pnpm install
@@ -118,6 +150,16 @@ jobs:
           if (Test-Path 'src-tauri/resources/mihomo.exe') {
             Copy-Item 'src-tauri/resources/mihomo.exe' $staging
             Write-Host 'Portable bundle includes mihomo.exe'
+          }
+
+          # Geo data must sit next to the exe in portable mode: the core is
+          # spawned with `-d <data dir>`, and `seed_geo_files` copies from here.
+          foreach ($geo in @('geoip.metadb', 'Country.mmdb')) {
+            $source = "src-tauri/resources/$geo"
+            if (Test-Path $source) {
+              Copy-Item $source $staging
+              Write-Host "Portable bundle includes $geo"
+            }
           }
 
           $archive = "dist-portable/clash-app-proxy-${{ github.ref_name }}-windows-portable.zip"
@@ -213,15 +255,47 @@ jobs:
           chmod +x src-tauri/resources/mihomo
           ./src-tauri/resources/mihomo -v || echo "::warning::mihomo -v failed (non-fatal)"
 
-      - name: Bundle the core into the packages (bundle.resources)
+      - name: Download Geo data (linux, best effort)
         shell: bash
         continue-on-error: true
         run: |
-          if [ -x src-tauri/resources/mihomo ]; then
-            node -e "const fs=require('fs');const p='src-tauri/tauri.conf.json';const c=JSON.parse(fs.readFileSync(p,'utf8'));c.bundle=c.bundle||{};const r=c.bundle.resources||[];if(!r.includes('resources/mihomo'))r.push('resources/mihomo');c.bundle.resources=r;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n');console.log('bundle.resources =',JSON.stringify(r));"
-          else
-            echo "::warning::No bundled core; packages will rely on a user-provided Mihomo binary."
-          fi
+          set -uo pipefail
+          mkdir -p src-tauri/resources
+          fetch() {
+            local url="$1" out="$2"
+            if curl -fsSL --retry 2 -H 'User-Agent: clash-app-proxy-ci' "$url" -o "$out"; then
+              local size
+              size="$(stat -c '%s' "$out" 2>/dev/null || echo 0)"
+              if [ "$size" -lt 1024 ]; then
+                echo "::warning::geo data looks empty ($size bytes): $url"
+                rm -f "$out"
+                return 1
+              fi
+              echo "Bundled geo data: $out ($size bytes) <- $url"
+              return 0
+            fi
+            rm -f "$out"
+            return 1
+          }
+
+          fetch 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/geoip.metadb' \
+            'src-tauri/resources/geoip.metadb' || echo "::warning::geoip.metadb unavailable"
+          fetch 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/Country.mmdb' \
+            'src-tauri/resources/Country.mmdb' \
+            || fetch 'https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/country.mmdb' \
+                 'src-tauri/resources/Country.mmdb' \
+            || echo "::warning::Country.mmdb unavailable"
+
+      - name: Bundle the core + Geo data into the packages (bundle.resources)
+        shell: bash
+        continue-on-error: true
+        run: |
+          for f in resources/mihomo resources/geoip.metadb resources/Country.mmdb; do
+            if [ -e "src-tauri/$f" ]; then
+              node -e "const fs=require('fs');const p='src-tauri/tauri.conf.json';const c=JSON.parse(fs.readFileSync(p,'utf8'));c.bundle=c.bundle||{};const r=c.bundle.resources||[];const t=process.argv[1];if(!r.includes(t))r.push(t);c.bundle.resources=r;fs.writeFileSync(p,JSON.stringify(c,null,2)+'\n');console.log('bundle.resources =',JSON.stringify(r));" "$f"
+            fi
+          done
+          echo 'Resources exist:' && ls -l src-tauri/resources || true
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile || pnpm install

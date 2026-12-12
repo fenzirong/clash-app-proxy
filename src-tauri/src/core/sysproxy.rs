@@ -44,6 +44,116 @@ pub fn apply_system_proxy(enabled: bool, port: u16) -> Result<(), String> {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Reading the current system proxy
+ * ------------------------------------------------------------------------- */
+
+/// Environment variables that may carry a proxy URL, most specific first.
+///
+/// Only read off Windows: Windows uses the WinINet registry values instead, and
+/// `HTTP_PROXY` there is usually just a leftover from a shell session.
+#[cfg(not(target_os = "windows"))]
+const PROXY_ENV_VARS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+/// The proxy URL the operating system would use, normalised to `scheme://host:port`.
+///
+/// Why this exists: `reqwest` is built here with `default-features = false`, so
+/// it does **not** read the Windows registry's WinINet settings on its own. A
+/// subscription download therefore went straight out even though the machine
+/// (or our own "系统代理" toggle) had a working proxy configured — the single
+/// most common cause of "订阅下载失败" on Windows. Callers attach the returned
+/// value with `reqwest::Proxy::all`.
+///
+/// Returns `None` when no proxy is configured, which lets the download ladder
+/// skip a duplicate of the direct route.
+pub fn read_system_proxy() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::read()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        read_env_proxy()
+    }
+}
+
+/// First non-empty proxy env var, normalised.
+#[cfg(not(target_os = "windows"))]
+fn read_env_proxy() -> Option<String> {
+    PROXY_ENV_VARS
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find_map(|value| normalize_proxy_url(&value))
+}
+
+/// Trim a proxy value and give it a scheme when the platform omits one.
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in ["http://", "https://", "socks5://", "socks4://", "socks://"] {
+        if lower.starts_with(scheme) {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    Some(format!("http://{trimmed}"))
+}
+
+/// Parse WinINet's `ProxyServer` value into one usable proxy URL.
+///
+/// Two shapes exist in the wild:
+///  * a bare `host:port` (`127.0.0.1:7890`), used for every protocol;
+///  * a per-protocol list (`http=127.0.0.1:7897;https=127.0.0.1:7897`).
+///
+/// For the second shape `https` wins (that is what a subscription fetch uses),
+/// then `http`, then socks. A scheme already present is kept, otherwise
+/// `http://` is prepended — `reqwest::Proxy::all` needs an absolute URL.
+pub(crate) fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if !trimmed.contains('=') {
+        return normalize_proxy_url(trimmed);
+    }
+
+    let mut http: Option<&str> = None;
+    let mut https: Option<&str> = None;
+    let mut socks: Option<&str> = None;
+
+    for part in trimmed.split(';') {
+        let Some((scheme, address)) = part.split_once('=') else {
+            continue;
+        };
+        let address = address.trim();
+        if address.is_empty() {
+            continue;
+        }
+        match scheme.trim().to_ascii_lowercase().as_str() {
+            "https" => https = Some(address),
+            "http" => http = Some(address),
+            "socks" | "socks4" | "socks5" => socks = Some(address),
+            // `ftp` / `gopher` / unknown protocols are irrelevant here.
+            _ => {}
+        }
+    }
+
+    normalize_proxy_url(https.or(http).or(socks)?)
+}
+
+/* ------------------------------------------------------------------------- *
  * Windows
  * ------------------------------------------------------------------------- */
 
@@ -83,6 +193,35 @@ mod windows {
     use super::{InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED};
 
     const INTERNET_SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+    /// Current WinINet proxy, or `None` when it is disabled/unset.
+    ///
+    /// `ProxyEnable` is a `REG_DWORD` (sometimes stored as a string by odd
+    /// installers), so both shapes are accepted and anything but `1` counts as
+    /// disabled — exactly what WinINet itself does.
+    pub fn read() -> Option<String> {
+        let key = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey_with_flags(INTERNET_SETTINGS, KEY_QUERY_VALUE)
+            .ok()?;
+
+        let enabled = match key.get_value::<u32, _>("ProxyEnable") {
+            Ok(flag) => flag == 1,
+            Err(_) => match key.get_value::<String, _>("ProxyEnable") {
+                Ok(text) => text.trim() == "1",
+                Err(_) => false,
+            },
+        };
+        if !enabled {
+            return None;
+        }
+
+        let server: String = key.get_value("ProxyServer").ok()?;
+        let parsed = super::parse_windows_proxy_server(&server);
+        if parsed.is_none() {
+            log::debug!("注册表里的 ProxyServer 无法解析: {server:?}");
+        }
+        parsed
+    }
 
     /// Make every WinINet client notice the registry write immediately.
     ///
@@ -232,6 +371,61 @@ mod tests {
     #[test]
     fn proxy_host_is_loopback() {
         assert_eq!(PROXY_HOST, "127.0.0.1");
+    }
+
+    #[test]
+    fn parses_a_bare_host_port_proxy() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890"),
+            "a scheme-less value must get http:// prepended"
+        );
+        assert_eq!(
+            parse_windows_proxy_server("  127.0.0.1:7890  ").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+    }
+
+    #[test]
+    fn parses_a_per_protocol_proxy_list() {
+        // https wins: that is the scheme a subscription fetch uses.
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7897;https=127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        // http alone still works, and socks is the last resort.
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        // Blank entries are skipped rather than producing "http://".
+        assert_eq!(
+            parse_windows_proxy_server("http=;https=127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+    }
+
+    #[test]
+    fn keeps_an_explicit_proxy_scheme() {
+        assert_eq!(
+            parse_windows_proxy_server("http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks5://127.0.0.1:7891").as_deref(),
+            Some("socks5://127.0.0.1:7891")
+        );
+    }
+
+    #[test]
+    fn empty_proxy_values_yield_none() {
+        assert!(parse_windows_proxy_server("").is_none());
+        assert!(parse_windows_proxy_server("   ").is_none());
+        assert!(parse_windows_proxy_server("http=;https=;").is_none());
     }
 
     /// Only the platforms whose implementation is a pure no-op are safe to call

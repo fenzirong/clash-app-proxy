@@ -613,9 +613,30 @@ pub struct DnsConfig {
     /// Resolvers used when `nameserver` answers are polluted.
     pub fallback: Vec<String>,
     /// Route DNS lookups through the rule engine (so rules can pick a resolver).
+    ///
+    /// Mihomo ≥ v1.19 refuses to boot when this is `true` while
+    /// `proxy-server-nameserver` is empty, so the default stays `false` and
+    /// `app_proxy::apply_dns_block` repairs the pair whenever it is enabled.
     pub respect_rules: bool,
+    /// Resolvers used to look up the **destination of a proxy** (the `server:`
+    /// of every node). Only meaningful together with `respect-rules`: Mihomo
+    /// rejects `respect-rules: true` when this list is empty.
+    #[serde(default = "default_proxy_server_nameserver")]
+    pub proxy_server_nameserver: Vec<String>,
     /// Prefer HTTP/3 (QUIC) for DoH resolvers.
     pub prefer_h3: bool,
+}
+
+/// Default resolvers for `proxy-server-nameserver`.
+///
+/// Deliberately DoH at the two mainstream CN providers: this list only resolves
+/// the *proxy endpoints* themselves, so it has to work before any rule or tunnel
+/// exists.
+fn default_proxy_server_nameserver() -> Vec<String> {
+    vec![
+        "https://223.5.5.5/dns-query".to_string(),
+        "https://doh.pub/dns-query".to_string(),
+    ]
 }
 
 impl Default for DnsConfig {
@@ -646,7 +667,10 @@ impl Default for DnsConfig {
                 "https://1.1.1.1/dns-query".to_string(),
                 "https://dns.google/dns-query".to_string(),
             ],
-            respect_rules: true,
+            // Mihomo v1.19+ aborts the start when `respect-rules` is on without
+            // `proxy-server-nameserver`, so the safe default is off.
+            respect_rules: false,
+            proxy_server_nameserver: default_proxy_server_nameserver(),
             prefer_h3: false,
         }
     }
@@ -939,9 +963,17 @@ mod tests {
         assert!(dns.enable);
         assert_eq!(dns.enhanced_mode, "fake-ip");
         assert_eq!(dns.fake_ip_range, "198.18.0.1/16");
-        assert!(dns.respect_rules);
+        assert!(!dns.respect_rules, "respect-rules must default to off");
         assert!(!dns.prefer_h3);
         assert!(!dns.default_nameserver.is_empty());
+        assert_eq!(
+            dns.proxy_server_nameserver,
+            vec![
+                "https://223.5.5.5/dns-query".to_string(),
+                "https://doh.pub/dns-query".to_string()
+            ],
+            "proxy-server-nameserver must default to usable DoH resolvers"
+        );
         assert!(dns
             .nameserver
             .iter()
@@ -950,6 +982,29 @@ mod tests {
         let json = serde_json::to_string(&dns).expect("serialize dns");
         assert!(json.contains("\"enhancedMode\":\"fake-ip\""));
         assert!(json.contains("\"fakeIpRange\""));
+        assert!(json.contains("\"proxyServerNameserver\""));
+    }
+
+    #[test]
+    fn legacy_dns_json_without_proxy_server_nameserver_uses_the_default() {
+        // A `dns-config.json` written by v0.2.2 has no `proxyServerNameserver`:
+        // it must still load, with a non-empty resolver list.
+        let legacy = r#"{
+            "enable": true,
+            "enhancedMode": "fake-ip",
+            "fakeIpRange": "198.18.0.1/16",
+            "respectRules": true,
+            "preferH3": false
+        }"#;
+        let dns: DnsConfig = serde_json::from_str(legacy).expect("legacy dns config");
+        assert!(dns.respect_rules);
+        assert_eq!(
+            dns.proxy_server_nameserver,
+            vec![
+                "https://223.5.5.5/dns-query".to_string(),
+                "https://doh.pub/dns-query".to_string()
+            ]
+        );
     }
 
     #[test]

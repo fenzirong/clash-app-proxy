@@ -73,12 +73,16 @@ const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(25);
 /// Redirect budget for a subscription download (short-link services chain 3-4).
 const SUBSCRIPTION_MAX_REDIRECTS: usize = 10;
 
-/// Verge-parity UA: almost every panel whitelists it and answers with the YAML.
-const SUBSCRIPTION_UA: &str = "clash-verge/v2.1.0";
-
-/// Fallback UA for panels that strictly match `clash.meta` and answer 400/403/
-/// 406/502 to anything else.
-const SUBSCRIPTION_UA_META: &str = "clash.meta/v1.19.0";
+/// Clash client identities tried in order for every download route.
+///
+/// Panels whitelist a specific client string: Verge works almost everywhere,
+/// `clash.meta` covers panels that only match the core name, and the legacy
+/// `ClashforWindows` string is still the only one some old deployments accept.
+const SUBSCRIPTION_UAS: [&str; 3] = [
+    "clash-verge/v2.1.0",
+    "clash.meta/v1.19.0",
+    "ClashforWindows/0.20.39",
+];
 
 /// Statuses that mean "the panel rejected our identity", not "the link is wrong".
 const UA_RETRY_STATUSES: [u16; 4] = [400, 403, 406, 502];
@@ -927,10 +931,14 @@ fn json_port_field(value: &serde_json::Value, key: &str) -> Option<u16> {
 /// *reachability*, and each failure mode needs a different exit: a stale OS
 /// system proxy, a panel only reachable through the tunnel we already run, or a
 /// plain direct connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SubscriptionRoute {
-    /// Default client behaviour: honour `HTTP(S)_PROXY` and the OS system proxy.
-    SystemProxy,
+    /// Default client behaviour, with the OS proxy URL resolved up front.
+    ///
+    /// The URL is carried in the variant because `reqwest` is built with
+    /// `default-features = false` and therefore never reads the Windows registry
+    /// by itself; without this the route is indistinguishable from `Direct`.
+    SystemProxy(String),
     /// Tunnel through our own mixed inbound (`127.0.0.1:<mixed_port>`).
     LocalCore(u16),
     /// Ignore every proxy setting.
@@ -940,7 +948,7 @@ enum SubscriptionRoute {
 impl SubscriptionRoute {
     fn label(&self) -> String {
         match self {
-            Self::SystemProxy => "系统代理".to_string(),
+            Self::SystemProxy(url) => format!("系统代理 {url}"),
             Self::LocalCore(port) => format!("本地内核 127.0.0.1:{port}"),
             Self::Direct => "直连".to_string(),
         }
@@ -963,10 +971,10 @@ enum SubscriptionAttempt {
 }
 
 fn subscription_ua_label(user_agent: &str) -> &'static str {
-    if user_agent == SUBSCRIPTION_UA_META {
-        "clash.meta"
-    } else {
-        "clash-verge"
+    match user_agent {
+        "clash.meta/v1.19.0" => "clash.meta",
+        "ClashforWindows/0.20.39" => "ClashforWindows",
+        _ => "clash-verge",
     }
 }
 
@@ -1494,14 +1502,17 @@ impl AppState {
     ///
     /// Strategy order (first usable 2xx wins):
     ///
-    /// 1. system/default client — honours the OS system proxy, 25 s, 10 redirects;
+    /// 1. system proxy — only when one is actually configured, because `reqwest`
+    ///    here is built with `default-features = false` and would otherwise go
+    ///    direct anyway (a silent duplicate of step 3);
     /// 2. our own mixed inbound (`127.0.0.1:<mixed_port>`) when the core runs;
     /// 3. a `no_proxy()` direct client — the escape hatch for a **broken or stale
     ///    system proxy**, which is the single most common cause of "订阅下载失败";
-    /// 4. any attempt that answered 400/403/406/502 is retried with
-    ///    `clash.meta/v1.19.0`, because some panels strictly match that UA;
-    /// 5. any attempt that failed on TLS/certificate is retried with
-    ///    `danger_accept_invalid_certs(true)` (self-signed panel certificates).
+    /// 4. per route, up to three Clash identities (Verge → clash.meta → CFW);
+    ///    a new UA is tried on 400/403/406/502 and when the panel answers HTML;
+    /// 5. once per route, transport/TLS failures are retried with `http1_only()`
+    ///    and `danger_accept_invalid_certs(true)` (self-signed panel certs, MITM
+    ///    boxes and HTTP/2-incompatible edges).
     ///
     /// Every attempt contributes one line of diagnostics, so an exhausted ladder
     /// returns a message that names the actual cause instead of "下载失败".
@@ -1521,74 +1532,103 @@ impl AppState {
             ));
         }
 
-        let mixed_port = self.settings_snapshot().mixed_port;
-        let mut routes = vec![SubscriptionRoute::SystemProxy];
+        let mut routes: Vec<SubscriptionRoute> = Vec::new();
+
+        // The OS proxy has to be read here: without it this route would behave
+        // exactly like `Direct` and only waste one of the three UA slots.
+        match sysproxy::read_system_proxy() {
+            Some(proxy_url) => {
+                log::debug!("订阅下载使用系统代理: {proxy_url}");
+                routes.push(SubscriptionRoute::SystemProxy(proxy_url));
+            }
+            None => log::debug!("未检测到系统代理，跳过该系统代理路线"),
+        }
+
         if self.mihomo.is_running() {
+            let mixed_port = self.settings_snapshot().mixed_port;
             routes.push(SubscriptionRoute::LocalCore(mixed_port));
         }
         // Direct is always tried: it is the only route that survives a stale
-        // `HTTP_PROXY` left behind by a crashed session.
+        // proxy left behind by a crashed session.
         routes.push(SubscriptionRoute::Direct);
 
         let mut diagnostics: Vec<String> = Vec::new();
         let mut attempts = 0u32;
 
         for route in routes {
-            let mut user_agent = SUBSCRIPTION_UA;
-            let mut accept_invalid_certs = false;
-            let mut retried_with_meta_ua = false;
+            // Bound the ladder: the HTTP/1.1 + no-cert-check retry runs once per
+            // route, not once per UA.
+            let mut relaxed_tried = false;
 
-            loop {
-                attempts += 1;
+            'ua: for user_agent in SUBSCRIPTION_UAS {
+                let mut relaxed = false;
 
-                let mut variant = format!("{} + UA {}", route.label(), subscription_ua_label(user_agent));
-                if accept_invalid_certs {
-                    variant.push_str(" + 跳过证书校验");
-                }
+                loop {
+                    attempts += 1;
 
-                match self
-                    .subscription_attempt(target, route, user_agent, accept_invalid_certs)
-                    .await
-                {
-                    SubscriptionAttempt::Fetched { body, meta } => {
-                        if body.trim().is_empty() {
-                            diagnostics.push(format!("{variant}: 响应为空"));
+                    let mut variant = format!(
+                        "{} + UA {}",
+                        route.label(),
+                        subscription_ua_label(user_agent)
+                    );
+                    if relaxed {
+                        variant.push_str(" + HTTP/1.1 + 跳过证书校验");
+                    }
+
+                    match self
+                        .subscription_attempt(target, &route, user_agent, relaxed)
+                        .await
+                    {
+                        SubscriptionAttempt::Fetched { body, meta } => {
+                            if body.trim().is_empty() {
+                                diagnostics.push(format!("{variant}: 响应为空"));
+                                break 'ua;
+                            }
+                            if looks_like_html(&body) {
+                                // A web page means the panel/edge rejected us:
+                                // another identity may get the YAML.
+                                diagnostics.push(format!("{variant}: 返回了 HTML 网页"));
+                                break;
+                            }
+                            log::info!(
+                                "订阅下载成功（{}，{} 字节，UA {}）",
+                                route.label(),
+                                body.len(),
+                                subscription_ua_label(user_agent)
+                            );
+                            return Ok((body, meta));
+                        }
+                        SubscriptionAttempt::Http { status, excerpt } => {
+                            if excerpt.is_empty() {
+                                diagnostics.push(format!("{variant}: HTTP {status}"));
+                            } else {
+                                diagnostics.push(format!("{variant}: HTTP {status} — {excerpt}"));
+                            }
+
+                            // Only an identity rejection is worth another UA.
+                            if !UA_RETRY_STATUSES.contains(&status) {
+                                break 'ua;
+                            }
                             break;
                         }
-                        log::info!(
-                            "订阅下载成功（{}，{} 字节，UA {}）",
-                            route.label(),
-                            body.len(),
-                            subscription_ua_label(user_agent)
-                        );
-                        return Ok((body, meta));
-                    }
-                    SubscriptionAttempt::Http { status, excerpt } => {
-                        if excerpt.is_empty() {
-                            diagnostics.push(format!("{variant}: HTTP {status}"));
-                        } else {
-                            diagnostics.push(format!("{variant}: HTTP {status} — {excerpt}"));
+                        SubscriptionAttempt::Tls(message) => {
+                            diagnostics.push(format!("{variant}: 证书校验失败 — {message}"));
+                            if !relaxed && !relaxed_tried {
+                                relaxed = true;
+                                relaxed_tried = true;
+                                continue;
+                            }
+                            break;
                         }
-
-                        // The panel rejected our identity, not our URL.
-                        if UA_RETRY_STATUSES.contains(&status) && !retried_with_meta_ua {
-                            retried_with_meta_ua = true;
-                            user_agent = SUBSCRIPTION_UA_META;
-                            continue;
+                        SubscriptionAttempt::Transport(message) => {
+                            diagnostics.push(format!("{variant}: {message}"));
+                            if !relaxed && !relaxed_tried {
+                                relaxed = true;
+                                relaxed_tried = true;
+                                continue;
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    SubscriptionAttempt::Tls(message) => {
-                        diagnostics.push(format!("{variant}: 证书校验失败 — {message}"));
-                        if !accept_invalid_certs {
-                            accept_invalid_certs = true;
-                            continue;
-                        }
-                        break;
-                    }
-                    SubscriptionAttempt::Transport(message) => {
-                        diagnostics.push(format!("{variant}: {message}"));
-                        break;
                     }
                 }
             }
@@ -1604,25 +1644,38 @@ impl AppState {
     }
 
     /// One attempt: build the client for `route` and perform the GET.
+    ///
+    /// `relaxed` downgrades the attempt to HTTP/1.1 and drops certificate
+    /// verification — the last rung for self-signed panels and edges that break
+    /// on HTTP/2.
     async fn subscription_attempt(
         &self,
         url: &str,
-        route: SubscriptionRoute,
+        route: &SubscriptionRoute,
         user_agent: &str,
-        accept_invalid_certs: bool,
+        relaxed: bool,
     ) -> SubscriptionAttempt {
         let mut builder = reqwest::Client::builder()
             .timeout(SUBSCRIPTION_TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(SUBSCRIPTION_MAX_REDIRECTS));
 
-        if accept_invalid_certs {
-            builder = builder.danger_accept_invalid_certs(true);
+        if relaxed {
+            builder = builder.danger_accept_invalid_certs(true).http1_only();
         }
 
         builder = match route {
-            // Leave the proxy configuration untouched: reqwest then follows
-            // `HTTP(S)_PROXY` and the OS system proxy.
-            SubscriptionRoute::SystemProxy => builder,
+            // Explicit, because a `default-features = false` reqwest ignores the
+            // Windows registry proxy entirely.
+            SubscriptionRoute::SystemProxy(proxy_url) => {
+                match reqwest::Proxy::all(proxy_url) {
+                    Ok(proxy) => builder.proxy(proxy),
+                    Err(err) => {
+                        return SubscriptionAttempt::Transport(format!(
+                            "构建系统代理失败({proxy_url}): {err}"
+                        ))
+                    }
+                }
+            }
             SubscriptionRoute::LocalCore(port) => {
                 match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
                     Ok(proxy) => builder.proxy(proxy),
@@ -2798,7 +2851,10 @@ mod tests {
         );
         // The default DNS form is enabled, so the block is always present.
         assert!(yaml.contains("enhanced-mode: fake-ip"), "got {yaml}");
-        assert!(yaml.contains("respect-rules: true"));
+        // `respect-rules` defaults to off, and the resolver list Mihomo v1.19+
+        // demands is written either way, so the pair can never be invalid.
+        assert!(yaml.contains("respect-rules: false"), "got {yaml}");
+        assert!(yaml.contains("proxy-server-nameserver:"), "got {yaml}");
     }
 
     #[tokio::test]

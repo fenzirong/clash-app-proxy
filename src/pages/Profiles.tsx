@@ -217,6 +217,8 @@ export default function Profiles() {
   const [yamlName, setYamlName] = useState('');
   const [yamlValue, setYamlValue] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  /** Full backend diagnostics for the last failed URL import (never truncated). */
+  const [urlError, setUrlError] = useState<string | null>(null);
 
   const [editId, setEditId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
@@ -250,6 +252,11 @@ export default function Profiles() {
     [],
   );
 
+  // A stale import error must never greet the next attempt.
+  useEffect(() => {
+    if (modal !== 'url') setUrlError(null);
+  }, [modal]);
+
   /* ---- data ------------------------------------------------------------ */
 
   const load = useCallback(async (silent = false) => {
@@ -277,6 +284,7 @@ export default function Profiles() {
   const closeModal = useCallback(() => {
     setModal(null);
     setSubmitting(false);
+    setUrlError(null);
     setEditId(null);
     setEditLoading(false);
     setEditSaving(false);
@@ -290,6 +298,7 @@ export default function Profiles() {
       return;
     }
     setSubmitting(true);
+    setUrlError(null);
     try {
       const created = await tauriApi.importProfileUrl(urlName.trim() || '新建订阅', urlValue.trim());
       window.dispatchEvent(new Event('clash-state-changed'));
@@ -299,7 +308,11 @@ export default function Profiles() {
       setUrlValue('');
       closeModal();
     } catch (err) {
-      notify(errorText(err), 'err');
+      // Keep the full diagnostics inside the modal: the toast truncates, and the
+      // backend message names the exact failing route / UA / certificate problem.
+      const text = errorText(err);
+      setUrlError(text);
+      notify(text, 'err');
     } finally {
       setSubmitting(false);
     }
@@ -868,12 +881,23 @@ export default function Profiles() {
                 <input
                   className="input font-mono text-xs"
                   value={urlValue}
-                  onChange={(event) => setUrlValue(event.target.value)}
+                  onChange={(event) => {
+                    setUrlValue(event.target.value);
+                    if (urlError) setUrlError(null);
+                  }}
                   placeholder="https://example.com/api/v1/client/subscribe?token=…"
                   spellCheck={false}
                   autoFocus
                 />
               </label>
+              {urlError && (
+                <div className="flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-600 dark:text-rose-400">
+                  <AlertCircle className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} />
+                  <span className="min-w-0 break-words whitespace-pre-wrap font-mono">
+                    {urlError}
+                  </span>
+                </div>
+              )}
               <p className="rounded-md bg-secondary px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
                 导入后配置写入应用数据目录，激活后才会生成运行时配置。订阅链接中的 token 只保存在本机。
               </p>

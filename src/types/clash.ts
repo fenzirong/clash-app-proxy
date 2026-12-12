@@ -213,6 +213,13 @@ export interface DnsConfig {
   fallback: string[];
   /** Route DNS lookups through the rule engine. */
   respectRules: boolean;
+  /**
+   * Resolvers used to look up the `server:` of every proxy node.
+   *
+   * Mihomo v1.19+ refuses to start when `respectRules` is on while this list is
+   * empty, so the backend always fills it in before writing the runtime config.
+   */
+  proxyServerNameserver?: string[];
   /** Prefer HTTP/3 (QUIC) for DoH resolvers. */
   preferH3: boolean;
 }

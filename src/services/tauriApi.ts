@@ -416,7 +416,10 @@ const DEFAULT_DNS_CONFIG: DnsConfig = {
   defaultNameserver: ['223.5.5.5', '119.29.29.29', '8.8.8.8'],
   nameserver: ['https://doh.pub/dns-query', 'https://dns.alidns.com/dns-query'],
   fallback: ['https://1.1.1.1/dns-query', 'https://dns.google/dns-query'],
-  respectRules: true,
+  // Mihomo v1.19+ refuses to start with `respectRules` on and an empty
+  // `proxyServerNameserver`, so both track the Rust defaults.
+  respectRules: false,
+  proxyServerNameserver: ['https://223.5.5.5/dns-query', 'https://doh.pub/dns-query'],
   preferH3: false,
 };
 

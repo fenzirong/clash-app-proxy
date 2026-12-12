@@ -440,11 +440,80 @@ fn apply_dns_block(map: &mut Mapping, dns: &DnsConfig) {
     set_seq_if_any(&mut block, "default-nameserver", &dns.default_nameserver);
     set_seq_if_any(&mut block, "nameserver", &dns.nameserver);
     set_seq_if_any(&mut block, "fallback", &dns.fallback);
+    set_seq_if_any(
+        &mut block,
+        "proxy-server-nameserver",
+        &dns.proxy_server_nameserver,
+    );
 
     set_key(&mut block, "respect-rules", Value::from(dns.respect_rules));
     set_key(&mut block, "prefer-h3", Value::from(dns.prefer_h3));
 
+    // Hard guard: Mihomo v1.19+ aborts the whole start with
+    //   `if "respect-rules" is turned on, "proxy-server-nameserver" cannot be empty`
+    // so the pair is repaired here, after every layer (structured config, the
+    // profile's own `dns:` block, an old saved `dns-config.json`) has been merged.
+    ensure_respect_rules_nameserver(&mut block, dns);
+
     set_key(map, "dns", Value::Mapping(block));
+}
+
+/// Fallback resolvers used when `respect-rules` is on but nothing usable was
+/// configured: plain UDP resolvers work before any tunnel exists.
+const RESPECT_RULES_FALLBACK_NAMESERVER: [&str; 2] = ["223.5.5.5", "119.29.29.29"];
+
+/// Whether a YAML sequence holds at least one non-blank string.
+fn has_non_blank_entry(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_sequence)
+        .map(|seq| {
+            seq.iter()
+                .any(|item| item.as_str().is_some_and(|text| !text.trim().is_empty()))
+        })
+        .unwrap_or(false)
+}
+
+/// Guarantee that `respect-rules: true` never ships with an empty
+/// `proxy-server-nameserver`.
+///
+/// Runs against the *merged* block, so it also repairs a profile that hard-codes
+/// `respect-rules: true` in its own `dns:` section, and a stale `dns-config.json`
+/// written by an older release. Without it Mihomo v1.19+ refuses to start and the
+/// UI only shows a fatal DNS error.
+fn ensure_respect_rules_nameserver(block: &mut Mapping, dns: &DnsConfig) {
+    let respect_rules = find(block, "respect-rules")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if !respect_rules {
+        return;
+    }
+
+    if has_non_blank_entry(find(block, "proxy-server-nameserver")) {
+        return;
+    }
+
+    // Prefer the plain resolvers the user already configured — that is exactly
+    // what `default-nameserver` holds; otherwise use the built-in pair.
+    let source: Vec<String> = if dns.default_nameserver.iter().any(|ns| !ns.trim().is_empty()) {
+        dns.default_nameserver.clone()
+    } else {
+        RESPECT_RULES_FALLBACK_NAMESERVER
+            .iter()
+            .map(|ns| (*ns).to_string())
+            .collect()
+    };
+
+    let cleaned: Vec<String> = source
+        .iter()
+        .map(|ns| ns.trim().to_string())
+        .filter(|ns| !ns.is_empty())
+        .collect();
+
+    log::warn!(
+        "respect-rules 已开启但 proxy-server-nameserver 为空，已自动补全为 {cleaned:?}（Mihomo v1.19+ 拒绝该组合）"
+    );
+    set_key(block, "proxy-server-nameserver", seq_of(&cleaned));
 }
 
 /// Patch the `tun:` block.
@@ -1885,12 +1954,113 @@ rules:
             text_at(&block, "fake-ip-range").as_deref(),
             Some("198.18.0.1/16")
         );
-        assert_eq!(bool_at(&block, "respect-rules"), Some(true));
+        assert_eq!(bool_at(&block, "respect-rules"), Some(false));
         assert_eq!(bool_at(&block, "prefer-h3"), Some(false));
         assert_eq!(seq_at(&block, "default-nameserver"), dns.default_nameserver);
         assert_eq!(seq_at(&block, "nameserver"), dns.nameserver);
         assert_eq!(seq_at(&block, "fallback"), dns.fallback);
         assert_eq!(seq_at(&block, "fake-ip-filter"), dns.fake_ip_filter);
+        assert_eq!(
+            seq_at(&block, "proxy-server-nameserver"),
+            dns.proxy_server_nameserver
+        );
+    }
+
+    /// The v1.19 fatal error, first half: the shipped defaults must never emit
+    /// `respect-rules: true` without a resolver list.
+    #[test]
+    fn default_dns_config_is_a_valid_mihomo_v119_dns_block() {
+        let block = find(
+            &parse(&merge_full(
+                BASE_YAML,
+                &config(AppProxyMode::Override, false),
+                &[],
+                &DnsConfig::default(),
+                "",
+            )),
+            "dns",
+        )
+        .and_then(Value::as_mapping)
+        .cloned()
+        .expect("dns block");
+
+        if bool_at(&block, "respect-rules") == Some(true) {
+            assert!(
+                !seq_at(&block, "proxy-server-nameserver").is_empty(),
+                "respect-rules:true requires proxy-server-nameserver"
+            );
+        }
+        assert!(!seq_at(&block, "proxy-server-nameserver").is_empty());
+    }
+
+    /// The v1.19 fatal error, second half: the guard must repair the pair even
+    /// when the structured config itself says `respect-rules: true` with an
+    /// empty resolver list.
+    #[test]
+    fn respect_rules_true_with_empty_nameserver_is_repaired() {
+        let dns = DnsConfig {
+            enable: true,
+            respect_rules: true,
+            proxy_server_nameserver: Vec::new(),
+            ..DnsConfig::default()
+        };
+
+        let block = find(
+            &parse(&merge_full(
+                BASE_YAML,
+                &config(AppProxyMode::Override, false),
+                &[],
+                &dns,
+                "",
+            )),
+            "dns",
+        )
+        .and_then(Value::as_mapping)
+        .cloned()
+        .expect("dns block");
+
+        assert_eq!(bool_at(&block, "respect-rules"), Some(true));
+        assert_eq!(
+            seq_at(&block, "proxy-server-nameserver"),
+            dns.default_nameserver,
+            "the guard must fall back to default-nameserver"
+        );
+        assert!(!seq_at(&block, "proxy-server-nameserver").is_empty());
+    }
+
+    /// A profile (or an old `dns-config.json`) that pins `respect-rules: true`
+    /// on its own is repaired as well.
+    #[test]
+    fn profile_respect_rules_without_nameserver_is_repaired() {
+        let base = "dns:\n  enable: true\n  respect-rules: true\n  proxy-server-nameserver: []\n";
+        let dns = DnsConfig {
+            enable: true,
+            respect_rules: true,
+            proxy_server_nameserver: Vec::new(),
+            default_nameserver: Vec::new(),
+            ..DnsConfig::default()
+        };
+
+        let block = find(
+            &parse(&merge_full(
+                base,
+                &config(AppProxyMode::Override, false),
+                &[],
+                &dns,
+                "",
+            )),
+            "dns",
+        )
+        .and_then(Value::as_mapping)
+        .cloned()
+        .expect("dns block");
+
+        assert_eq!(bool_at(&block, "respect-rules"), Some(true));
+        assert_eq!(
+            seq_at(&block, "proxy-server-nameserver"),
+            vec!["223.5.5.5".to_string(), "119.29.29.29".to_string()],
+            "with nothing configured the built-in resolvers must be used"
+        );
     }
 
     #[test]

@@ -943,6 +943,12 @@ enum SubscriptionRoute {
     LocalCore(u16),
     /// Ignore every proxy setting.
     Direct,
+    /// Direct connection pinned to an IPv4 address resolved via DoH (223.5.5.5),
+    /// bypassing broken IPv6 and Fake-IP UDP/53 hijacking.
+    DirectDoH {
+        host: String,
+        addr: std::net::SocketAddr,
+    },
 }
 
 impl SubscriptionRoute {
@@ -951,6 +957,7 @@ impl SubscriptionRoute {
             Self::SystemProxy(url) => format!("系统代理 {url}"),
             Self::LocalCore(port) => format!("本地内核 127.0.0.1:{port}"),
             Self::Direct => "直连".to_string(),
+            Self::DirectDoH { addr, .. } => format!("直连(DoH {addr})"),
         }
     }
 }
@@ -978,36 +985,130 @@ fn subscription_ua_label(user_agent: &str) -> &'static str {
     }
 }
 
-/// Whether a transport error is a TLS/certificate problem.
-///
-/// Self-signed panel certificates and MITM boxes produce wording like
-/// "invalid peer certificate", "certificate has expired", "tls handshake
-/// failure"; `reqwest` reports all of them as `is_connect()`.
-fn looks_like_tls_error(error: &reqwest::Error) -> bool {
-    let text = error.to_string().to_lowercase();
-    if ["certificate", "ssl", "tls", "handshake", "unknown issuer", "invalid peer"]
-        .iter()
-        .any(|needle| text.contains(needle))
-    {
-        return true;
+/// Walk `std::error::Error::source()` so reqwest's generic outer wrapper
+/// ("error sending request for url (...)") yields the real underlying cause
+/// (DNS failure, TLS handshake error, connection reset, proxy refused, …).
+fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&dyn std::error::Error> = error.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.is_empty() && parts.last().map(|p| p != &text).unwrap_or(true) {
+            parts.push(text);
+        }
+        current = source.source();
     }
-    error.is_connect() && text.contains("cert")
+    if parts.is_empty() {
+        error.to_string()
+    } else {
+        parts.join(" -> ")
+    }
 }
 
-/// Concise transport diagnostic for the final error message.
+/// Whether a transport error is a TLS/certificate problem.
+///
+/// Inspects the full `.source()` chain because `reqwest::Error::to_string()`
+/// only prints `"error sending request for url (...)"`.
+fn looks_like_tls_error(error: &reqwest::Error) -> bool {
+    let text = format!("{} {}", error, format_error_chain(error)).to_lowercase();
+    [
+        "certificate",
+        "ssl",
+        "tls",
+        "handshake",
+        "unknown issuer",
+        "invalid peer",
+        "unexpected eof",
+        "alert",
+        "webpki",
+        "rustls",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
+/// Concise transport diagnostic for the final error message, including the real
+/// underlying `.source()` chain.
 fn describe_subscription_error(error: &reqwest::Error) -> String {
+    let detail = format_error_chain(error);
     if error.is_timeout() {
-        format!("连接超时({}s)", SUBSCRIPTION_TIMEOUT.as_secs())
+        format!("连接超时({}s): {detail}", SUBSCRIPTION_TIMEOUT.as_secs())
     } else if error.is_connect() {
-        format!("无法连接: {error}")
+        format!("无法连接: {detail}")
     } else if error.is_redirect() {
-        format!("重定向失败(超过 {SUBSCRIPTION_MAX_REDIRECTS} 次或跨域被拒绝): {error}")
+        format!("重定向失败(超过 {SUBSCRIPTION_MAX_REDIRECTS} 次或跨域被拒绝): {detail}")
     } else if error.is_body() || error.is_decode() {
-        format!("响应解码失败(可能是压缩或编码问题): {error}")
+        format!("响应解码失败(可能是压缩或编码问题): {detail}")
     } else if error.is_request() {
-        format!("请求失败: {error}")
+        format!("请求失败: {detail}")
     } else {
-        error.to_string()
+        detail
+    }
+}
+
+/// Whether an IP belongs to Clash/Mihomo's default Fake-IP ranges
+/// (`198.18.0.0/15` or `2001:2::/48` / `fc00::/7`).
+fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            (segs[0] == 0x2001 && segs[1] == 0x0002) || (segs[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+/// Extract the first A-record IPv4 from an Alibaba/Cloudflare DoH JSON payload.
+fn parse_doh_ipv4_response(body: &str) -> Option<std::net::Ipv4Addr> {
+    let json: serde_json::Value = serde_json::from_str(body).ok()?;
+    let answers = json.get("Answer")?.as_array()?;
+    for entry in answers {
+        if entry.get("type").and_then(|v| v.as_u64()) == Some(1) {
+            if let Some(ip_str) = entry.get("data").and_then(|v| v.as_str()) {
+                if let Ok(ip) = ip_str.trim().parse::<std::net::Ipv4Addr>() {
+                    if !is_fake_ip(std::net::IpAddr::V4(ip)) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a hostname to a real IPv4 via Alibaba Public DoH (`223.5.5.5` literal
+/// IP, bypassing local UDP/53 Fake-IP hijacking).
+async fn resolve_via_doh_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?;
+    let doh_url = format!("https://223.5.5.5/resolve?name={host}&type=A");
+    let resp = client.get(&doh_url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    parse_doh_ipv4_response(&text)
+}
+
+/// Check if OS DNS currently resolves `host` to a Fake-IP address.
+async fn os_dns_returns_fake_ip(host: &str, port: u16) -> bool {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs.into_iter().any(|addr| is_fake_ip(addr.ip())),
+        _ => false,
     }
 }
 
@@ -1552,10 +1653,24 @@ impl AppState {
         // proxy left behind by a crashed session.
         routes.push(SubscriptionRoute::Direct);
 
+        // Parse host/port once for DoH bypass & Fake-IP diagnostics.
+        let parsed_host_port: Option<(String, u16)> = reqwest::Url::parse(target)
+            .ok()
+            .and_then(|u| {
+                let host = u.host_str()?.to_string();
+                let port = u.port_or_known_default().unwrap_or(443);
+                Some((host, port))
+            });
+
         let mut diagnostics: Vec<String> = Vec::new();
         let mut attempts = 0u32;
+        let mut tried_doh = false;
 
-        for route in routes {
+        let mut route_idx = 0usize;
+        while route_idx < routes.len() {
+            let route = routes[route_idx].clone();
+            route_idx += 1;
+
             // Bound the ladder: the HTTP/1.1 + no-cert-check retry runs once per
             // route, not once per UA.
             let mut relaxed_tried = false;
@@ -1612,13 +1727,14 @@ impl AppState {
                             break;
                         }
                         SubscriptionAttempt::Tls(message) => {
-                            diagnostics.push(format!("{variant}: 证书校验失败 — {message}"));
+                            diagnostics.push(format!("{variant}: 证书/TLS 失败 — {message}"));
                             if !relaxed && !relaxed_tried {
                                 relaxed = true;
                                 relaxed_tried = true;
                                 continue;
                             }
-                            break;
+                            // TLS/transport failure will not be fixed by changing UA.
+                            break 'ua;
                         }
                         SubscriptionAttempt::Transport(message) => {
                             diagnostics.push(format!("{variant}: {message}"));
@@ -1627,18 +1743,41 @@ impl AppState {
                                 relaxed_tried = true;
                                 continue;
                             }
-                            break;
+                            // Dead TCP/DNS/proxy route will not be fixed by changing UA.
+                            break 'ua;
                         }
+                    }
+                }
+            }
+
+            // If we just exhausted Direct without success, try resolving the real
+            // IPv4 via Alibaba DoH (223.5.5.5) to bypass Fake-IP / broken IPv6.
+            if !tried_doh && matches!(route, SubscriptionRoute::Direct) {
+                tried_doh = true;
+                if let Some((ref host, port)) = parsed_host_port {
+                    if let Some(ipv4) = resolve_via_doh_ipv4(host).await {
+                        routes.push(SubscriptionRoute::DirectDoH {
+                            host: host.clone(),
+                            addr: std::net::SocketAddr::new(std::net::IpAddr::V4(ipv4), port),
+                        });
                     }
                 }
             }
         }
 
-        let detail = if diagnostics.is_empty() {
+        let mut detail = if diagnostics.is_empty() {
             "没有可用的下载方式".to_string()
         } else {
             diagnostics.join("；")
         };
+
+        if let Some((ref host, port)) = parsed_host_port {
+            if os_dns_returns_fake_ip(host, port).await {
+                detail.push_str(
+                    "。\n提示：检测到域名被解析为 Fake-IP（其他代理软件的 TUN 模式正在接管流量），请先关闭其他代理软件的 TUN 模式，或在「从 YAML 导入」中粘贴配置内容",
+                );
+            }
+        }
 
         Err(format!("下载订阅失败（共尝试 {attempts} 次）：{detail}"))
     }
@@ -1687,6 +1826,9 @@ impl AppState {
                 }
             }
             SubscriptionRoute::Direct => builder.no_proxy(),
+            SubscriptionRoute::DirectDoH { host, addr } => {
+                builder.no_proxy().resolve(host, *addr)
+            }
         };
 
         let client = match builder.build() {
@@ -1706,7 +1848,7 @@ impl AppState {
             Ok(response) => response,
             Err(err) => {
                 if looks_like_tls_error(&err) {
-                    return SubscriptionAttempt::Tls(err.to_string());
+                    return SubscriptionAttempt::Tls(format_error_chain(&err));
                 }
                 return SubscriptionAttempt::Transport(describe_subscription_error(&err));
             }
@@ -2518,6 +2660,32 @@ mod tests {
         IsolatedState { state, _dir: dir }
     }
 
+    /// A loopback port with no listener: bind ephemeral, read the port, drop the
+    /// socket. Retried until a connect is actually refused, so "no core running"
+    /// assertions stay deterministic even on a machine that runs a real mihomo on
+    /// the default controller port (9090).
+    fn closed_controller_port() -> u16 {
+        for _ in 0..32 {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral");
+            let port = listener.local_addr().expect("local addr").port();
+            drop(listener);
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                return port;
+            }
+        }
+        panic!("no closed loopback port available");
+    }
+
+    /// Isolated state whose external controller points at a dead port, so
+    /// controller calls must fail regardless of what the host machine runs.
+    fn state_without_core(tag: &str) -> IsolatedState {
+        let state = isolated_state(tag);
+        let port = closed_controller_port();
+        lock(&state.settings).controller_port = port;
+        *lock(&state.controller) = ControllerClient::new(port, "");
+        state
+    }
+
     fn sample_config() -> AppProxyConfig {
         AppProxyConfig {
             enabled: true,
@@ -2807,7 +2975,7 @@ mod tests {
 
     #[tokio::test]
     async fn controller_calls_fail_cleanly_without_a_core() {
-        let state = state();
+        let state = state_without_core("no-core-controller");
         if state.mihomo.is_running() {
             return;
         }
@@ -3039,7 +3207,7 @@ mod tests {
 
     #[tokio::test]
     async fn new_mihomo_calls_fail_cleanly_without_a_core() {
-        let state = isolated_state("parity-mihomo");
+        let state = state_without_core("parity-mihomo");
         if state.mihomo.is_running() {
             return;
         }
@@ -3349,5 +3517,23 @@ mod tests {
             .await
             .expect_err("non-HTTP scheme");
         assert!(err.contains("http://") && err.contains("https://"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn detects_clash_fake_ip_ranges() {
+        assert!(is_fake_ip("198.18.0.26".parse().unwrap()));
+        assert!(is_fake_ip("198.19.255.1".parse().unwrap()));
+        assert!(is_fake_ip("2001:2::1a".parse().unwrap()));
+        assert!(!is_fake_ip("104.21.46.141".parse().unwrap()));
+        assert!(!is_fake_ip("172.67.139.53".parse().unwrap()));
+    }
+
+    #[test]
+    fn parses_doh_ipv4_answer_and_skips_fake_ip() {
+        let payload = r#"{"Status":0,"Answer":[{"name":"sub.example.","type":1,"data":"198.18.0.26"},{"name":"sub.example.","type":1,"data":"104.21.46.141"}]}"#;
+        assert_eq!(
+            parse_doh_ipv4_response(payload),
+            Some("104.21.46.141".parse().unwrap())
+        );
     }
 }

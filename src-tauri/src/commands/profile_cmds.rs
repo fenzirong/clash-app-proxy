@@ -41,8 +41,9 @@ pub async fn import_profile_url(
     state: State<'_, AppState>,
     name: String,
     url: String,
+    proxy_url: Option<String>,
 ) -> Result<ProfileItem, String> {
-    state.import_profile_url(name, url).await
+    state.import_profile_url(name, url, proxy_url).await
 }
 
 /// Store a pasted / uploaded YAML document as a profile.

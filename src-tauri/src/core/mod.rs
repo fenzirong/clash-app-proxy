@@ -933,6 +933,8 @@ fn json_port_field(value: &serde_json::Value, key: &str) -> Option<u16> {
 /// plain direct connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SubscriptionRoute {
+    /// User-supplied temporary proxy URL from the import modal (tried first).
+    CustomProxy(String),
     /// Default client behaviour, with the OS proxy URL resolved up front.
     ///
     /// The URL is carried in the variant because `reqwest` is built with
@@ -941,6 +943,8 @@ enum SubscriptionRoute {
     SystemProxy(String),
     /// Tunnel through our own mixed inbound (`127.0.0.1:<mixed_port>`).
     LocalCore(u16),
+    /// Another local proxy listening on common Clash/V2Ray ports (e.g. 7897/10809).
+    DetectedLocalProxy(u16),
     /// Ignore every proxy setting.
     Direct,
     /// Direct connection pinned to an IPv4 address resolved via DoH (223.5.5.5),
@@ -954,12 +958,49 @@ enum SubscriptionRoute {
 impl SubscriptionRoute {
     fn label(&self) -> String {
         match self {
+            Self::CustomProxy(url) => format!("自定义代理 {url}"),
             Self::SystemProxy(url) => format!("系统代理 {url}"),
             Self::LocalCore(port) => format!("本地内核 127.0.0.1:{port}"),
+            Self::DetectedLocalProxy(port) => format!("本机代理 127.0.0.1:{port}"),
             Self::Direct => "直连".to_string(),
             Self::DirectDoH { addr, .. } => format!("直连(DoH {addr})"),
         }
     }
+}
+
+/// Normalize a user-provided proxy string (e.g. `127.0.0.1:7897` -> `http://127.0.0.1:7897`).
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("http://{trimmed}"))
+    }
+}
+
+/// Quickly probe common local Clash/V2Ray proxy ports on `127.0.0.1` so users
+/// running another proxy client (e.g. Clash Verge on 7897 or v2rayN on 10809)
+/// can import GFW-blocked subscriptions automatically.
+async fn probe_local_proxy_ports(exclude_port: Option<u16>) -> Vec<u16> {
+    const COMMON_PORTS: [u16; 6] = [7897, 7890, 7891, 10809, 10808, 20171];
+    let mut found = Vec::new();
+    for port in COMMON_PORTS {
+        if exclude_port == Some(port) {
+            continue;
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if matches!(
+            tokio::time::timeout(Duration::from_millis(150), tokio::net::TcpStream::connect(addr))
+                .await,
+            Ok(Ok(_))
+        ) {
+            found.push(port);
+        }
+    }
+    found
 }
 
 /// Result of one download attempt.
@@ -1620,6 +1661,7 @@ impl AppState {
     async fn fetch_subscription_text(
         &self,
         url: &str,
+        custom_proxy: Option<&str>,
     ) -> Result<(String, SubscriptionMeta), String> {
         let target = url.trim().trim_matches('"').trim();
         if target.is_empty() {
@@ -1635,6 +1677,10 @@ impl AppState {
 
         let mut routes: Vec<SubscriptionRoute> = Vec::new();
 
+        if let Some(proxy_url) = custom_proxy.and_then(normalize_proxy_url) {
+            routes.push(SubscriptionRoute::CustomProxy(proxy_url));
+        }
+
         // The OS proxy has to be read here: without it this route would behave
         // exactly like `Direct` and only waste one of the three UA slots.
         match sysproxy::read_system_proxy() {
@@ -1645,10 +1691,19 @@ impl AppState {
             None => log::debug!("未检测到系统代理，跳过该系统代理路线"),
         }
 
+        let mut own_port: Option<u16> = None;
         if self.mihomo.is_running() {
             let mixed_port = self.settings_snapshot().mixed_port;
+            own_port = Some(mixed_port);
             routes.push(SubscriptionRoute::LocalCore(mixed_port));
         }
+
+        // Auto-detect other local proxy clients (e.g. Clash Verge on 7897) so
+        // GFW-blocked subscriptions work even before our own profile is active.
+        for port in probe_local_proxy_ports(own_port).await {
+            routes.push(SubscriptionRoute::DetectedLocalProxy(port));
+        }
+
         // Direct is always tried: it is the only route that survives a stale
         // proxy left behind by a crashed session.
         routes.push(SubscriptionRoute::Direct);
@@ -1771,6 +1826,16 @@ impl AppState {
             diagnostics.join("；")
         };
 
+        let lower_detail = detail.to_lowercase();
+        if lower_detail.contains("10054")
+            || lower_detail.contains("connection reset")
+            || lower_detail.contains("tls handshake eof")
+        {
+            detail.push_str(
+                "。\n提示：订阅域名可能被网络阻断（SNI/TCP RST），请在上方「下载代理（可选）」填写可用代理地址（如 http://127.0.0.1:7897），或使用「粘贴 YAML」直接导入",
+            );
+        }
+
         if let Some((ref host, port)) = parsed_host_port {
             if os_dns_returns_fake_ip(host, port).await {
                 detail.push_str(
@@ -1803,6 +1868,14 @@ impl AppState {
         }
 
         builder = match route {
+            SubscriptionRoute::CustomProxy(proxy_url) => match reqwest::Proxy::all(proxy_url) {
+                Ok(proxy) => builder.proxy(proxy),
+                Err(err) => {
+                    return SubscriptionAttempt::Transport(format!(
+                        "构建自定义代理失败({proxy_url}): {err}"
+                    ))
+                }
+            },
             // Explicit, because a `default-features = false` reqwest ignores the
             // Windows registry proxy entirely.
             SubscriptionRoute::SystemProxy(proxy_url) => {
@@ -1815,7 +1888,7 @@ impl AppState {
                     }
                 }
             }
-            SubscriptionRoute::LocalCore(port) => {
+            SubscriptionRoute::LocalCore(port) | SubscriptionRoute::DetectedLocalProxy(port) => {
                 match reqwest::Proxy::all(format!("http://127.0.0.1:{port}")) {
                     Ok(proxy) => builder.proxy(proxy),
                     Err(err) => {
@@ -1880,8 +1953,11 @@ impl AppState {
         &self,
         name: String,
         url: String,
+        proxy_url: Option<String>,
     ) -> Result<ProfileItem, String> {
-        let (body, meta) = self.fetch_subscription_text(&url).await?;
+        let (body, meta) = self
+            .fetch_subscription_text(&url, proxy_url.as_deref())
+            .await?;
         let yaml = normalize_subscription_yaml(&body)?;
 
         // A panel-provided filename beats "本地配置" when the user typed nothing.
@@ -1990,7 +2066,7 @@ impl AppState {
             .ok_or_else(|| format!("配置「{}」是本地 YAML，没有可更新的订阅地址", profile.name))?;
 
         let (body, meta) = self
-            .fetch_subscription_text(&url)
+            .fetch_subscription_text(&url, None)
             .await
             .map_err(|err| format!("更新订阅失败({}): {err}", profile.name))?;
 
@@ -2951,7 +3027,7 @@ mod tests {
             .await
             .is_err());
         assert!(state
-            .import_profile_url("x".to_string(), "  ".to_string())
+            .import_profile_url("x".to_string(), "  ".to_string(), None)
             .await
             .is_err());
     }
@@ -3506,17 +3582,30 @@ mod tests {
         let state = isolated_state("parity-subscribe-url");
 
         let err = state
-            .fetch_subscription_text("   ")
+            .fetch_subscription_text("   ", None)
             .await
             .expect_err("blank URL");
         assert!(err.contains("不能为空"), "unexpected error: {err}");
 
         // An `ss://` share link is a node, not a subscription endpoint.
         let err = state
-            .fetch_subscription_text("  ss://abc@host:443#node  ")
+            .fetch_subscription_text("  ss://abc@host:443#node  ", None)
             .await
             .expect_err("non-HTTP scheme");
         assert!(err.contains("http://") && err.contains("https://"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn normalizes_user_supplied_proxy_url() {
+        assert_eq!(normalize_proxy_url("  "), None);
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5://127.0.0.1:10808").as_deref(),
+            Some("socks5://127.0.0.1:10808")
+        );
     }
 
     #[test]

@@ -158,14 +158,12 @@ function Modal({ title, subtitle, onClose, children, footer, wide }: ModalProps)
   return (
     <div
       role="presentation"
-      onClick={onClose}
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/45 p-0 backdrop-blur-sm sm:items-center sm:p-6"
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        onClick={(event) => event.stopPropagation()}
         className={[
           'card flex max-h-[88vh] w-full flex-col overflow-hidden animate-slide-up',
           wide ? 'sm:max-w-3xl' : 'sm:max-w-lg',
@@ -214,6 +212,7 @@ export default function Profiles() {
 
   const [urlName, setUrlName] = useState('');
   const [urlValue, setUrlValue] = useState('');
+  const [urlProxy, setUrlProxy] = useState('');
   const [yamlName, setYamlName] = useState('');
   const [yamlValue, setYamlValue] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -294,13 +293,17 @@ export default function Profiles() {
 
   const submitUrl = useCallback(async () => {
     if (!looksLikeUrl(urlValue)) {
-      notify('请填写以 http:// 或 https:// 开头的订阅链接', 'err');
+      setUrlError('请填写以 http:// 或 https:// 开头的订阅链接');
       return;
     }
     setSubmitting(true);
     setUrlError(null);
     try {
-      const created = await tauriApi.importProfileUrl(urlName.trim() || '新建订阅', urlValue.trim());
+      const created = await tauriApi.importProfileUrl(
+        urlName.trim() || '新建订阅',
+        urlValue.trim(),
+        urlProxy.trim() || undefined,
+      );
       window.dispatchEvent(new Event('clash-state-changed'));
       await load(true);
       notify(`已导入订阅「${created.name}」`);
@@ -308,15 +311,13 @@ export default function Profiles() {
       setUrlValue('');
       closeModal();
     } catch (err) {
-      // Keep the full diagnostics inside the modal: the toast truncates, and the
-      // backend message names the exact failing route / UA / certificate problem.
-      const text = errorText(err);
-      setUrlError(text);
-      notify(text, 'err');
+      // Keep the full diagnostics inside the modal only; firing a bottom toast
+      // here would overlap the modal footer buttons.
+      setUrlError(errorText(err));
     } finally {
       setSubmitting(false);
     }
-  }, [closeModal, load, notify, urlName, urlValue]);
+  }, [closeModal, load, notify, urlName, urlProxy, urlValue]);
 
   const submitYaml = useCallback(async () => {
     if (yamlValue.trim().length < 16) {
@@ -824,7 +825,7 @@ export default function Profiles() {
         {toast && (
           <div
             className={[
-              'fixed bottom-4 left-1/2 z-[60] -translate-x-1/2 rounded-md border px-3 py-2 text-xs shadow-pop animate-slide-up',
+              'fixed bottom-4 left-1/2 z-[60] max-h-28 max-w-md -translate-x-1/2 overflow-y-auto break-words rounded-md border px-3 py-2 text-xs shadow-pop animate-slide-up',
               toast.tone === 'ok'
                 ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                 : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
@@ -890,8 +891,23 @@ export default function Profiles() {
                   autoFocus
                 />
               </label>
+              <label className="block">
+                <span className="mb-1 block text-xs font-medium text-muted-foreground">
+                  下载代理（可选，订阅直连被阻断时填写）
+                </span>
+                <input
+                  className="input font-mono text-xs"
+                  value={urlProxy}
+                  onChange={(event) => {
+                    setUrlProxy(event.target.value);
+                    if (urlError) setUrlError(null);
+                  }}
+                  placeholder="例如：http://127.0.0.1:7897 或 socks5://127.0.0.1:10808"
+                  spellCheck={false}
+                />
+              </label>
               {urlError && (
-                <div className="flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-600 dark:text-rose-400">
+                <div className="scroll-area scroll-area-thin flex max-h-48 items-start gap-2 overflow-y-auto rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-600 dark:text-rose-400">
                   <AlertCircle className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} />
                   <span className="min-w-0 break-words whitespace-pre-wrap font-mono">
                     {urlError}

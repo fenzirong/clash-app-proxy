@@ -1111,8 +1111,13 @@ export function listProfiles(): Promise<ProfileItem[]> {
   });
 }
 
-export function importProfileUrl(name: string, url: string): Promise<ProfileItem> {
-  return bridge('import_profile_url', { name, url }, async () => {
+export function importProfileUrl(
+  name: string,
+  url: string,
+  proxyUrl?: string,
+): Promise<ProfileItem> {
+  const cleanProxy = proxyUrl?.trim() || undefined;
+  return bridge('import_profile_url', { name, url, proxyUrl: cleanProxy }, async () => {
     await sleep(900);
     const id = nextId('profile');
     const profile: ProfileItem = {

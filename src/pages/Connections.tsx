@@ -840,8 +840,7 @@ export default function Connections() {
         {detail && (
           <div className="fixed inset-0 z-50 flex justify-end">
             <div
-              role="presentation"
-              onClick={() => setDetailId(null)}
+              aria-hidden="true"
               className="absolute inset-0 bg-black/40 backdrop-blur-sm"
             />
             <aside

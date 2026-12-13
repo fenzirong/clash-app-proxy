@@ -502,10 +502,8 @@ export default function Layout({ children }: LayoutProps) {
       {/* ======================================================== more sheet */}
       {moreOpen && (
         <div className="fixed inset-0 z-40 md:hidden" role="dialog" aria-modal="true">
-          <button
-            type="button"
-            aria-label={t('common.close')}
-            onClick={() => setMoreOpen(false)}
+          <div
+            aria-hidden="true"
             className="absolute inset-0 bg-black/40 backdrop-blur-sm"
           />
           <div className="absolute inset-x-0 bottom-0 animate-slide-up rounded-t-2xl border-t border-border bg-card pb-safe shadow-pop">

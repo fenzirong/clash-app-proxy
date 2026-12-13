@@ -129,8 +129,12 @@ function expireInfo(expire: number | undefined): ExpireInfo | null {
   return { label: `${date} 到期`, className: 'bg-secondary text-muted-foreground', days };
 }
 
-function looksLikeUrl(value: string): boolean {
-  return /^https?:\/\/\S+$/i.test(value.trim());
+/**
+ * The quick bar also accepts the deep links an airport's “一键导入” button copies
+ * (`clash://install-config?url=…`); the backend unwraps them.
+ */
+function looksLikeSubscriptionInput(value: string): boolean {
+  return /^(https?|clash|clash-verge|mihomo):\/\/\S+$/i.test(value.trim());
 }
 
 /* ------------------------------------------------------------------------- *
@@ -238,6 +242,15 @@ export default function Profiles() {
   const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err' } | null>(null);
   const toastTimer = useRef<number | null>(null);
 
+  /* ---- quick subscribe bar (paste & go) -------------------------------- */
+
+  const [quickUrl, setQuickUrl] = useState('');
+  const [quickName, setQuickName] = useState('');
+  const [quickProxy, setQuickProxy] = useState('');
+  const [quickAdvanced, setQuickAdvanced] = useState(false);
+  const [quickBusy, setQuickBusy] = useState(false);
+  const [quickError, setQuickError] = useState<string | null>(null);
+
   const notify = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
     setToast({ text, tone });
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
@@ -291,9 +304,25 @@ export default function Profiles() {
     setOverrideSaving(false);
   }, []);
 
+  /**
+   * Best-effort "ready to use": after activating a profile, start the core when
+   * it is installed but idle. Never throws — a core that refuses to start must
+   * not turn a successful import into an error.
+   */
+  const ensureCoreReady = useCallback(async () => {
+    try {
+      const status = await tauriApi.getCoreStatus();
+      if (!status.running && status.coreFound) {
+        await tauriApi.startCore().catch(() => {});
+      }
+    } catch {
+      // Status probe unavailable; the imported profile is still saved.
+    }
+  }, []);
+
   const submitUrl = useCallback(async () => {
-    if (!looksLikeUrl(urlValue)) {
-      setUrlError('请填写以 http:// 或 https:// 开头的订阅链接');
+    if (!looksLikeSubscriptionInput(urlValue)) {
+      setUrlError('请填写以 http:// 或 https:// 开头的订阅链接（也支持 clash:// 一键导入链接）');
       return;
     }
     setSubmitting(true);
@@ -304,9 +333,13 @@ export default function Profiles() {
         urlValue.trim(),
         urlProxy.trim() || undefined,
       );
+      // A subscription the user just added is the one they want to use: activate
+      // it and make sure the core is up, exactly like the quick bar does.
+      await tauriApi.activateProfile(created.id);
+      await ensureCoreReady();
       window.dispatchEvent(new Event('clash-state-changed'));
       await load(true);
-      notify(`已导入订阅「${created.name}」`);
+      notify(`已导入并激活「${created.name}」（${created.nodeCount} 个节点）`);
       setUrlName('');
       setUrlValue('');
       closeModal();
@@ -317,7 +350,45 @@ export default function Profiles() {
     } finally {
       setSubmitting(false);
     }
-  }, [closeModal, load, notify, urlName, urlProxy, urlValue]);
+  }, [closeModal, ensureCoreReady, load, notify, urlName, urlProxy, urlValue]);
+
+  /** Import → activate → make sure the core runs, all from one paste. */
+  const submitQuick = useCallback(async () => {
+    const url = quickUrl.trim();
+    if (!url) {
+      setQuickError('请先粘贴订阅链接');
+      return;
+    }
+    if (!looksLikeSubscriptionInput(url)) {
+      setQuickError('订阅链接需以 http://、https:// 或 clash:// 开头');
+      return;
+    }
+
+    setQuickBusy(true);
+    setQuickError(null);
+    try {
+      const created = await tauriApi.importProfileUrl(
+        quickName.trim(),
+        url,
+        quickProxy.trim() || undefined,
+      );
+      await tauriApi.activateProfile(created.id);
+      await ensureCoreReady();
+
+      window.dispatchEvent(new Event('clash-state-changed'));
+      await load(true);
+      setQuickUrl('');
+      setQuickName('');
+      setQuickProxy('');
+      notify(`已一键导入并激活「${created.name}」（${created.nodeCount} 个节点）`);
+    } catch (err) {
+      // Full diagnostics belong in the scrollable box under the bar — a giant
+      // toast would cover the very buttons the user needs next.
+      setQuickError(errorText(err));
+    } finally {
+      setQuickBusy(false);
+    }
+  }, [ensureCoreReady, load, notify, quickName, quickProxy, quickUrl]);
 
   const submitYaml = useCallback(async () => {
     if (yamlValue.trim().length < 16) {
@@ -559,6 +630,91 @@ export default function Profiles() {
             </button>
           </div>
         </div>
+
+        {/* quick subscribe bar — paste the link, hit 确定, done */}
+        <form
+          className="card mt-4 px-3 py-3 sm:px-4"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submitQuick();
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <span className="hidden size-8 shrink-0 place-items-center rounded-md bg-primary/10 text-primary sm:grid">
+              <Link2 className="size-4" strokeWidth={1.9} />
+            </span>
+            <input
+              className="input min-w-0 flex-1 font-mono text-xs"
+              value={quickUrl}
+              onChange={(event) => {
+                setQuickUrl(event.target.value);
+                if (quickError) setQuickError(null);
+              }}
+              placeholder="粘贴订阅链接（https://... 或 clash://...），按回车或点确定即可一键导入并激活"
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              aria-label="订阅链接"
+            />
+            <button type="submit" className="btn btn-primary shrink-0" disabled={quickBusy}>
+              {quickBusy ? (
+                <Loader2 className="size-4 animate-spin" strokeWidth={2.2} />
+              ) : (
+                <Check className="size-4" strokeWidth={2.4} />
+              )}
+              确定
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary shrink-0"
+              onClick={() => setQuickAdvanced((prev) => !prev)}
+              aria-expanded={quickAdvanced}
+              title="名称 / 下载代理"
+            >
+              <SlidersHorizontal className="size-4" strokeWidth={1.9} />
+              高级
+            </button>
+          </div>
+
+          {quickAdvanced && (
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <input
+                className="input text-xs"
+                value={quickName}
+                onChange={(event) => setQuickName(event.target.value)}
+                placeholder="名称（可选）"
+                aria-label="名称（可选）"
+              />
+              <input
+                className="input font-mono text-xs"
+                value={quickProxy}
+                onChange={(event) => setQuickProxy(event.target.value)}
+                placeholder="下载代理（可选）如 http://127.0.0.1:7897"
+                spellCheck={false}
+                aria-label="下载代理（可选）"
+              />
+            </div>
+          )}
+        </form>
+
+        {quickError && (
+          <div className="mt-2 flex items-start gap-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
+            <AlertCircle className="mt-0.5 size-3.5 shrink-0" strokeWidth={2} />
+            <div className="scroll-area scroll-area-thin max-h-44 min-w-0 flex-1 overflow-y-auto">
+              <p className="whitespace-pre-wrap break-words font-mono leading-relaxed">
+                {quickError}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setQuickError(null)}
+              aria-label="关闭错误提示"
+              className="btn btn-ghost -mr-1 -mt-1 size-6 shrink-0 p-0"
+            >
+              <X className="size-3.5" strokeWidth={2.2} />
+            </button>
+          </div>
+        )}
 
         {/* runtime config + global override entries */}
         <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">

@@ -981,6 +981,79 @@ fn normalize_proxy_url(raw: &str) -> Option<String> {
     }
 }
 
+/// Deep-link schemes behind a provider's “一键导入” button.
+const CLASH_DEEP_LINK_SCHEMES: [&str; 3] = ["clash://", "clash-verge://", "mihomo://"];
+
+/// Unwrap a `clash://install-config?url=...&name=...` deep link.
+///
+/// Providers' one-click buttons produce links like
+///
+/// ```text
+/// clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%2Fv1%2Fclient%2Fsubscribe%3Ftoken%3Dabc&name=MySub
+/// ```
+///
+/// which the downloader cannot use as-is: the real subscription is the
+/// percent-encoded `url` parameter, and `name` becomes the profile title when the
+/// user typed nothing. Anything that is not one of those schemes is returned
+/// trimmed and otherwise untouched, so the caller can call this unconditionally
+/// before validating the URL.
+///
+/// The payload is taken verbatim up to the first trailing `&name=` / `&insert=`
+/// marker, which keeps *unencoded* payloads (`url=https://…?token=abc&flag=clash`)
+/// intact while still separating an encoded payload from its own parameters.
+fn unwrap_clash_deep_link(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let lowered = trimmed.to_ascii_lowercase();
+
+    let Some(scheme) = CLASH_DEEP_LINK_SCHEMES
+        .iter()
+        .find(|scheme| lowered.starts_with(**scheme))
+    else {
+        return (trimmed.to_string(), None);
+    };
+
+    // The schemes are pure ASCII, so both strings share the same byte offsets.
+    let rest = &trimmed[scheme.len()..];
+    let Some(query_start) = rest.find('?') else {
+        return (trimmed.to_string(), None);
+    };
+    let query = &rest[query_start + 1..];
+
+    // Locate `url=` as a whole parameter, not as the tail of another key.
+    let mut url_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for part in query.split('&') {
+        if part.len() >= 4 && part[..4].eq_ignore_ascii_case("url=") {
+            url_start = Some(offset + 4);
+            break;
+        }
+        offset += part.len() + 1;
+    }
+    let Some(url_start) = url_start else {
+        return (trimmed.to_string(), None);
+    };
+
+    let mut payload = &query[url_start..];
+    for marker in ["&name=", "&NAME=", "&insert="] {
+        if let Some(index) = payload.find(marker) {
+            payload = &payload[..index];
+        }
+    }
+
+    let decoded_url = percent_decode(payload).trim().to_string();
+    if decoded_url.is_empty() {
+        return (trimmed.to_string(), None);
+    }
+
+    let name = parse_query(query)
+        .get("name")
+        .map(|value| percent_decode(value))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+
+    (decoded_url, name)
+}
+
 /// Quickly probe common local Clash/V2Ray proxy ports on `127.0.0.1` so users
 /// running another proxy client (e.g. Clash Verge on 7897 or v2rayN on 10809)
 /// can import GFW-blocked subscriptions automatically.
@@ -1001,6 +1074,97 @@ async fn probe_local_proxy_ports(exclude_port: Option<u16>) -> Vec<u16> {
         }
     }
     found
+}
+
+/* ---------------------- native `curl` last-resort route ------------------ */
+
+/// Name of the OS `curl` binary for this platform.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn curl_binary() -> &'static str {
+    if cfg!(windows) {
+        "curl.exe"
+    } else {
+        "curl"
+    }
+}
+
+/// Last-resort download through the operating system's own `curl`.
+///
+/// `reqwest` here ships **bundled rustls**, which ignores the OS certificate
+/// store. Panels with a private CA (or a MITM box whose root only exists in the
+/// Windows/Linux trust store) therefore fail on every `reqwest` route while
+/// `curl` — Schannel on Windows, OpenSSL + the OS store on Linux — succeeds. This
+/// is also the only route that inherits the OS proxy PAC every other time.
+///
+/// Returns `None` on any failure (binary missing, non-zero exit, empty body or an
+/// HTML error page) so the caller can append a diagnostic and keep the original
+/// error message.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn fetch_subscription_via_system_curl(url: &str, proxy: Option<&str>) -> Option<String> {
+    let mut command = tokio::process::Command::new(curl_binary());
+    command
+        .arg("-fsSL")
+        .arg("-4")
+        .arg("--max-time")
+        .arg("20")
+        .arg("-A")
+        .arg("clash-verge/v2.1.0");
+    if let Some(proxy) = proxy {
+        command.arg("-x").arg(proxy);
+    }
+    command.arg(url);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    // Never flash a console window on Windows. `tokio::process::Command` exposes
+    // `creation_flags` directly, so no `CommandExt` import is needed here.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(err)) => {
+            log::debug!("系统 curl 调用失败: {err}");
+            return None;
+        }
+        Err(_) => {
+            log::debug!("系统 curl 调用超时");
+            return None;
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        log::debug!(
+            "系统 curl 退出码 {}: {}",
+            output.status,
+            stderr.lines().next().unwrap_or("").trim()
+        );
+        return None;
+    }
+
+    let body = String::from_utf8_lossy(&output.stdout).into_owned();
+    if body.trim().is_empty() {
+        log::debug!("系统 curl 返回空响应");
+        return None;
+    }
+    if looks_like_html(&body) {
+        log::debug!("系统 curl 返回了 HTML 网页，丢弃");
+        return None;
+    }
+
+    Some(body)
+}
+
+/// Mobile builds have no `curl` to shell out to.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn fetch_subscription_via_system_curl(_url: &str, _proxy: Option<&str>) -> Option<String> {
+    None
 }
 
 /// Result of one download attempt.
@@ -1676,8 +1840,12 @@ impl AppState {
         }
 
         let mut routes: Vec<SubscriptionRoute> = Vec::new();
+        // Remembered for the native-`curl` last resort: whichever proxy we already
+        // know about is the best candidate to hand to a child process.
+        let mut fallback_proxy: Option<String> = None;
 
         if let Some(proxy_url) = custom_proxy.and_then(normalize_proxy_url) {
+            fallback_proxy = Some(proxy_url.clone());
             routes.push(SubscriptionRoute::CustomProxy(proxy_url));
         }
 
@@ -1686,6 +1854,9 @@ impl AppState {
         match sysproxy::read_system_proxy() {
             Some(proxy_url) => {
                 log::debug!("订阅下载使用系统代理: {proxy_url}");
+                if fallback_proxy.is_none() {
+                    fallback_proxy = Some(proxy_url.clone());
+                }
                 routes.push(SubscriptionRoute::SystemProxy(proxy_url));
             }
             None => log::debug!("未检测到系统代理，跳过该系统代理路线"),
@@ -1819,6 +1990,17 @@ impl AppState {
                 }
             }
         }
+
+        // One final rung before giving up: the OS `curl`, which uses the platform
+        // TLS stack (Schannel on Windows) instead of our bundled rustls. Panels
+        // with a private CA, MITM boxes and OS-only trust anchors only answer this
+        // route, and it costs one short child process.
+        if let Some(body) = fetch_subscription_via_system_curl(target, fallback_proxy.as_deref()).await
+        {
+            log::info!("订阅下载成功（系统 curl 兜底，{} 字节）", body.len());
+            return Ok((body, SubscriptionMeta::default()));
+        }
+        diagnostics.push("系统 curl 兜底: 未取得配置".to_string());
 
         let mut detail = if diagnostics.is_empty() {
             "没有可用的下载方式".to_string()
@@ -1955,14 +2137,21 @@ impl AppState {
         url: String,
         proxy_url: Option<String>,
     ) -> Result<ProfileItem, String> {
+        // "一键导入" buttons hand the browser a `clash://install-config?url=…`
+        // deep link; unwrap it first so pasting the raw link just works. A deep
+        // link's own `name` is only used when the user typed no name.
+        let (target_url, deep_link_name) = unwrap_clash_deep_link(&url);
+
         let (body, meta) = self
-            .fetch_subscription_text(&url, proxy_url.as_deref())
+            .fetch_subscription_text(&target_url, proxy_url.as_deref())
             .await?;
         let yaml = normalize_subscription_yaml(&body)?;
 
         // A panel-provided filename beats "本地配置" when the user typed nothing.
         let display_name = if name.trim().is_empty() {
-            meta.file_name.clone().unwrap_or_default()
+            deep_link_name
+                .or_else(|| meta.file_name.clone())
+                .unwrap_or_default()
         } else {
             name
         };
@@ -1970,7 +2159,7 @@ impl AppState {
         self.import_profile_yaml_inner(
             display_name,
             yaml,
-            Some(url.trim().to_string()),
+            Some(target_url),
             meta,
         )
     }
@@ -3615,6 +3804,50 @@ mod tests {
         assert!(is_fake_ip("2001:2::1a".parse().unwrap()));
         assert!(!is_fake_ip("104.21.46.141".parse().unwrap()));
         assert!(!is_fake_ip("172.67.139.53".parse().unwrap()));
+    }
+
+    #[test]
+    fn unwraps_clash_install_config_deep_links() {
+        let (url, name) = unwrap_clash_deep_link(
+            "clash://install-config?url=https%3A%2F%2Fsub.example.com%2Fapi%2Fv1%2Fclient%2Fsubscribe%3Ftoken%3Dabc&name=MySub",
+        );
+        assert_eq!(
+            url,
+            "https://sub.example.com/api/v1/client/subscribe?token=abc"
+        );
+        assert_eq!(name.as_deref(), Some("MySub"));
+
+        // Scheme matching is case-insensitive and a name is optional.
+        let (url, name) =
+            unwrap_clash_deep_link("Clash-Verge://install-config?url=https%3A%2F%2Fsub.example.com%2Fsub");
+        assert_eq!(url, "https://sub.example.com/sub");
+        assert_eq!(name, None);
+
+        // A percent-decoded UTF-8 name survives.
+        let (_, name) = unwrap_clash_deep_link(
+            "mihomo://install-config?url=https%3A%2F%2Fa.example%2Fb&name=%E6%88%91%E7%9A%84%E8%AE%A2%E9%98%85",
+        );
+        assert_eq!(name.as_deref(), Some("我的订阅"));
+
+        // An unencoded payload keeps the panel's own query parameters.
+        let (url, _) = unwrap_clash_deep_link(
+            "clash://install-config?url=https://a.example/sub?token=abc&flag=clash&insert=true",
+        );
+        assert_eq!(url, "https://a.example/sub?token=abc&flag=clash");
+    }
+
+    #[test]
+    fn plain_urls_pass_through_the_deep_link_unwrapper() {
+        let (url, name) = unwrap_clash_deep_link("  https://sub.example.com/link?token=1  ");
+        assert_eq!(url, "https://sub.example.com/link?token=1");
+        assert_eq!(name, None);
+
+        // A deep link without a usable `url` stays untouched, so the caller still
+        // reports the original input in its validation error.
+        let raw = "clash://install-config?name=NoUrl";
+        let (url, name) = unwrap_clash_deep_link(raw);
+        assert_eq!(url, raw);
+        assert_eq!(name, None);
     }
 
     #[test]

@@ -16,18 +16,27 @@ import java.io.File
 /**
  * Tauri Android entry point.
  *
- * Two additions over the generated stub:
+ * Three additions over the generated stub:
  *
  *  1. `onWebViewCreate` installs [AndroidBridge] as `ClashAndroidBridge` so the
  *     web layer can start/stop the VPN, poll status and enumerate apps.
  *  2. The `VpnService.prepare` consent dialog may only be shown by an Activity,
  *     so the start request is parked in [pendingStart] and replayed from
  *     `onActivityResult` once the user approves.
+ *  3. Every VPN transition funnels through `window.dispatchEvent(new
+ *     Event('clash-state-changed'))` via [notifyWebViewStateChanged], so the UI
+ *     refreshes immediately instead of waiting for the next poll.
  */
 class MainActivity : TauriActivity() {
 
     private val pendingLock = Any()
     private var pendingStart: JSONObject? = null
+
+    /**
+     * Set in [onWebViewCreate]; `null` before the WebView exists. Nullable on
+     * purpose so nothing keeps the WebView (or this Activity) alive.
+     */
+    private var webViewRef: WebView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -41,6 +50,7 @@ class MainActivity : TauriActivity() {
             webView.settings.domStorageEnabled = true
         }
         runCatching {
+            webViewRef = webView
             webView.addJavascriptInterface(AndroidBridge(this), "ClashAndroidBridge")
         }
     }
@@ -64,6 +74,25 @@ class MainActivity : TauriActivity() {
         } else {
             ClashVpnService.lastError = "用户拒绝了 VPN 授权"
             ClashVpnService.appendLog("用户拒绝了 VPN 授权")
+        }
+
+        // The service flips `running` from its own worker thread a moment later,
+        // so nudge the web layer to re-read the status instead of waiting for the
+        // next poll tick.
+        notifyWebViewStateChanged()
+    }
+
+    /**
+     * Re-dispatches the DOM event the React store listens for, so a state change
+     * that happened outside the JS bridge (consent dialog, system revoke) does
+     * not leave the UI stale. Safe from any thread: `post` marshals to the UI one.
+     */
+    internal fun notifyWebViewStateChanged() {
+        webViewRef?.post {
+            webViewRef?.evaluateJavascript(
+                "window.dispatchEvent(new Event('clash-state-changed'))",
+                null,
+            )
         }
     }
 
@@ -132,9 +161,18 @@ class MainActivity : TauriActivity() {
             val params = JSONObject(if (launchJson.isBlank()) "{}" else launchJson)
             synchronized(activity.pendingLock) { activity.pendingStart = params }
 
-            val consent = VpnService.prepare(activity)
+            // `@JavascriptInterface` runs on the WebView JavaBridge binder thread,
+            // not the UI thread: both the service start and the consent dialog
+            // have to be marshalled across.
+            val consent = runCatching { VpnService.prepare(activity) }.getOrNull()
             if (consent == null) {
-                activity.startServiceNow(params)
+                activity.runOnUiThread {
+                    runCatching { activity.startServiceNow(params) }
+                        .onFailure {
+                            ClashVpnService.lastError = "启动 VPN 服务失败: ${it.message}"
+                        }
+                    activity.notifyWebViewStateChanged()
+                }
                 JSONObject().put("ok", true).put("pendingPermission", false).toString()
             } else {
                 activity.runOnUiThread {
@@ -142,6 +180,7 @@ class MainActivity : TauriActivity() {
                         activity.startActivityForResult(consent, REQ_VPN_CONSENT)
                     }.onFailure {
                         ClashVpnService.lastError = "无法打开 VPN 授权对话框: ${it.message}"
+                        activity.notifyWebViewStateChanged()
                     }
                 }
                 JSONObject().put("ok", true).put("pendingPermission", true).toString()
@@ -155,7 +194,10 @@ class MainActivity : TauriActivity() {
 
         @JavascriptInterface
         fun stopVpn(): String = try {
-            activity.stopServiceNow()
+            activity.runOnUiThread {
+                activity.stopServiceNow()
+                activity.notifyWebViewStateChanged()
+            }
             JSONObject().put("ok", true).toString()
         } catch (t: Throwable) {
             JSONObject()

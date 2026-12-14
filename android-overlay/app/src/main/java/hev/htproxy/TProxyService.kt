@@ -3,15 +3,22 @@ package hev.htproxy
 /**
  * JNI facade over `libhev-socks5-tunnel.so` (heiher/hev-socks5-tunnel).
  *
- * The native library exports the exact symbols
- * `Java_hev_htproxy_TProxyService_TProxyStartService`,
- * `Java_hev_htproxy_TProxyService_TProxyStopService` and
- * `Java_hev_htproxy_TProxyService_TProxyGetStats`, so the package name and the
- * class name are load-bearing. Do not rename, do not move.
+ * The shipped `hev-socks5-tunnel.aar` does not rely on name-mangled
+ * `Java_hev_htproxy_...` exports: it registers every method from `JNI_OnLoad`
+ * through `RegisterNatives`. That means the class name, the method names AND the
+ * JNI signatures below must match the AAR byte for byte - otherwise
+ * `System.loadLibrary` still succeeds while the first call throws
+ * `UnsatisfiedLinkError`. Do not rename, do not move, do not retype.
  *
- * [loaded] is `false` when the `.so` is not bundled (best-effort CI download) or
- * when the ABI does not match; callers must degrade gracefully instead of
- * crashing the VPN service.
+ * Registered native signatures:
+ *  * `TProxyStartService(Ljava/lang/String;I)Z`
+ *  * `TProxyStopService()Z`
+ *  * `TProxyIsRunning()Z`
+ *  * `TProxyGetStats()[J`
+ *
+ * [loaded] is `false` when the `.so` is missing (absent from the APK, or stripped
+ * by R8) or when the ABI does not match; callers must degrade gracefully instead
+ * of crashing the VPN service.
  */
 object TProxyService {
     @Volatile
@@ -28,10 +35,13 @@ object TProxyService {
     }
 
     @JvmStatic
-    external fun TProxyStartService(configPath: String, fd: Int)
+    external fun TProxyStartService(configPath: String, fd: Int): Boolean
 
     @JvmStatic
-    external fun TProxyStopService()
+    external fun TProxyStopService(): Boolean
+
+    @JvmStatic
+    external fun TProxyIsRunning(): Boolean
 
     @JvmStatic
     external fun TProxyGetStats(): LongArray

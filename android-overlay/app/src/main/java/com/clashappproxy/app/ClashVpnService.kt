@@ -168,8 +168,9 @@ class ClashVpnService : VpnService() {
     }
 
     /**
-     * `assets/geo/*` -> `<dataDir>/*`, skipping files that already exist so a
-     * user-refreshed database is never clobbered by the bundled snapshot.
+     * Copies every file from `assets/geo/` into `<dataDir>/`, skipping files that
+     * already exist so a user-refreshed database is never clobbered by the
+     * bundled snapshot.
      */
     private fun copyBundledGeoAssets(dataDir: File) {
         for (name in GEO_ASSETS) {
@@ -301,13 +302,19 @@ class ClashVpnService : VpnService() {
 
         Thread {
             runCatching {
-                TProxyService.TProxyStartService(tproxyFile.absolutePath, tunFd)
+                // JNI_OnLoad + RegisterNatives registers this as returning a
+                // Boolean, so a `true` here means the tun pump really started.
+                val started = TProxyService.TProxyStartService(tproxyFile.absolutePath, tunFd)
+                if (started) {
+                    appendLog("hev-socks5-tunnel 已接管 TUN fd=$tunFd -> 127.0.0.1:$mixedPort")
+                } else {
+                    appendLog("TProxyStartService 返回 false：hev-socks5-tunnel 初始化失败，TUN 流量不转发")
+                }
             }.onFailure { appendLog("TProxyStartService 失败: ${it.message}") }
         }.apply {
             name = "hev-tproxy"
             isDaemon = true
         }.start()
-        appendLog("hev-socks5-tunnel 已接管 TUN fd=$tunFd -> 127.0.0.1:$mixedPort")
     }
 
     // ------------------------------------------------------------------- stop
@@ -319,7 +326,11 @@ class ClashVpnService : VpnService() {
     }
 
     private fun shutdown() {
-        runCatching { if (TProxyService.loaded) TProxyService.TProxyStopService() }
+        runCatching {
+            if (TProxyService.loaded && !TProxyService.TProxyStopService()) {
+                appendLog("TProxyStopService 返回 false：hev-socks5-tunnel 未在运行")
+            }
+        }
 
         runCatching { tunInterface?.close() }
         tunInterface = null

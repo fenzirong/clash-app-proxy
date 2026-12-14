@@ -432,80 +432,108 @@ jobs:
           python3 android-overlay/patch_android_manifest.py "$MANIFEST"
           python3 -c "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1]); print('AndroidManifest.xml parses cleanly')" "$MANIFEST"
 
+      - name: Harden R8 / ProGuard rules (JNI + @JavascriptInterface)
+        shell: bash
+        # Release builds minify with R8. Without these keeps, the class that
+        # `JNI_OnLoad` -> `RegisterNatives` binds by name (`hev.htproxy.*`) and the
+        # `@JavascriptInterface` bridge methods get renamed and stripped, which
+        # surfaces as UnsatisfiedLinkError or a bridge that silently vanishes.
+        run: |
+          set -euo pipefail
+          PRO=src-tauri/gen/android/app/proguard-rules.pro
+          mkdir -p "$(dirname "$PRO")"
+          touch "$PRO"
+          append_rule() {
+            local rule="$1"
+            if ! grep -Fqx -- "$rule" "$PRO"; then
+              printf '%s\n' "$rule" >> "$PRO"
+            fi
+          }
+          append_rule '-keep class hev.htproxy.** { *; }'
+          append_rule '-keep class com.clashappproxy.app.MainActivity$AndroidBridge { *; }'
+          append_rule '-keepattributes *Annotation*'
+          # A rules file nothing references would be dead weight, so surface that.
+          GRADLE="$(ls src-tauri/gen/android/app/build.gradle.kts src-tauri/gen/android/app/build.gradle 2>/dev/null | head -n1 || true)"
+          if [ -n "$GRADLE" ] && ! grep -q 'proguard-rules.pro' "$GRADLE"; then
+            echo "::warning::$GRADLE does not reference proguard-rules.pro"
+          fi
+          echo 'proguard-rules.pro:'
+          cat "$PRO"
+
       - name: Download Mihomo Android core (arm64-v8a)
         shell: bash
-        # Without the core the APK still installs and surfaces the missing-core
-        # error instead of crashing, so a rate-limited API must not fail the job.
-        continue-on-error: true
+        # Fatal on purpose: an APK without `libmihomo.so` cannot proxy anything, so
+        # a renamed asset, a rate-limited API or a truncated gunzip has to break
+        # the job instead of quietly shipping a core-less build.
         run: |
-          set -uo pipefail
+          set -euo pipefail
           JNI=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$JNI"
-          if ! curl -fsSL \
-              -H 'User-Agent: clash-app-proxy-ci' \
-              -H 'Accept: application/vnd.github+json' \
-              'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest' \
-              -o /tmp/mihomo-android.json; then
-            echo "::warning::Mihomo release API unavailable; shipping without libmihomo.so"
-            exit 0
-          fi
-          ASSET_URL="$(jq -r '[.assets[] | select(.name | test("^mihomo-android-arm64-v8a"))][0].browser_download_url // empty' /tmp/mihomo-android.json)"
+          curl -fsSL \
+            -H 'User-Agent: clash-app-proxy-ci' \
+            -H 'Accept: application/vnd.github+json' \
+            'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest' \
+            -o /tmp/mihomo-android.json
+          ASSET_URL="$(jq -r '[.assets[] | select(.name | test("^mihomo-android-arm64-v8-v[0-9.]+\\.gz$"))][0].browser_download_url // empty' /tmp/mihomo-android.json)"
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
-            echo "::warning::No mihomo-android-arm64-v8a asset in the latest release"
-            exit 0
+            ASSET_URL="$(jq -r '[.assets[] | select(.name | test("^mihomo-android-arm64-v8.*\\.gz$"))][0].browser_download_url // empty' /tmp/mihomo-android.json)"
+          fi
+          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
+            echo "::error::No mihomo-android-arm64-v8 asset in the latest release; published assets:"
+            jq -r '.assets[].name' /tmp/mihomo-android.json || true
+            exit 1
           fi
           echo "Bundling $ASSET_URL"
           curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/mihomo-android.bin
-          if file -b /tmp/mihomo-android.bin | grep -qi 'gzip'; then
-            gunzip -c /tmp/mihomo-android.bin > "$JNI/libmihomo.so"
-          else
-            cp /tmp/mihomo-android.bin "$JNI/libmihomo.so"
-          fi
+          case "$ASSET_URL" in
+            *.gz) gunzip -c /tmp/mihomo-android.bin > "$JNI/libmihomo.so" ;;
+            *)    cp /tmp/mihomo-android.bin "$JNI/libmihomo.so" ;;
+          esac
           chmod +x "$JNI/libmihomo.so"
-          ls -l "$JNI/libmihomo.so"
+          SIZE="$(stat -c '%s' "$JNI/libmihomo.so")"
+          echo "libmihomo.so: $SIZE bytes"
+          if [ "$SIZE" -lt 1048576 ]; then
+            echo "::error::libmihomo.so is missing or too small ($SIZE bytes < 1 MB)"
+            exit 1
+          fi
 
-      - name: Download hev-socks5-tunnel (arm64-v8a, best effort)
+      - name: Download hev-socks5-tunnel (arm64-v8a)
         shell: bash
-        # Full-device transparent proxying needs this library inside the APK as
-        # libhev-socks5-tunnel.so. TProxyService reports loaded=false when it is
-        # absent, so the build stays green either way.
-        continue-on-error: true
+        # TUN traffic is dropped without this library, so the exact AAR asset, the
+        # `jni/arm64-v8a` entry inside it and the final size are all enforced.
         run: |
-          set -uo pipefail
+          set -euo pipefail
           JNI=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$JNI"
-          if ! curl -fsSL \
-              -H 'User-Agent: clash-app-proxy-ci' \
-              -H 'Accept: application/vnd.github+json' \
-              'https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest' \
-              -o /tmp/hev.json; then
-            echo "::warning::hev-socks5-tunnel release API unavailable"
-            exit 0
-          fi
-          ASSET_URL="$(jq -r '[.assets[] | select(.name | test("(?i)android.*\\.(aar|zip)$"))][0].browser_download_url // empty' /tmp/hev.json)"
+          curl -fsSL \
+            -H 'User-Agent: clash-app-proxy-ci' \
+            -H 'Accept: application/vnd.github+json' \
+            'https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest' \
+            -o /tmp/hev.json
+          ASSET_URL="$(jq -r '[.assets[] | select(.name == "hev-socks5-tunnel.aar")][0].browser_download_url // empty' /tmp/hev.json)"
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
-            ASSET_URL="$(jq -r '[.assets[] | select(.name | test("(?i)\\.(aar|zip)$"))][0].browser_download_url // empty' /tmp/hev.json)"
-          fi
-          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
-            echo "::warning::No Android AAR/ZIP asset published; skipping transparent proxy library"
-            exit 0
+            echo "::error::hev-socks5-tunnel.aar is not published in the latest release; published assets:"
+            jq -r '.assets[].name' /tmp/hev.json || true
+            exit 1
           fi
           echo "Bundling $ASSET_URL"
-          curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/hev.bin
+          curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/hev-socks5-tunnel.aar
           rm -rf /tmp/hev && mkdir -p /tmp/hev
-          unzip -o -q /tmp/hev.bin -d /tmp/hev || true
-          FOUND="$(find /tmp/hev -path '*arm64-v8a*' -name 'libhev-socks5-tunnel.so' | head -n1)"
-          if [ -z "$FOUND" ]; then
-            FOUND="$(find /tmp/hev -name 'libhev-socks5-tunnel.so' | head -n1)"
-          fi
-          if [ -z "$FOUND" ]; then
-            echo "::warning::Archive has no libhev-socks5-tunnel.so; contents:"
+          unzip -o -q /tmp/hev-socks5-tunnel.aar -d /tmp/hev
+          SRC=/tmp/hev/jni/arm64-v8a/libhev-socks5-tunnel.so
+          if [ ! -f "$SRC" ]; then
+            echo "::error::hev-socks5-tunnel.aar has no jni/arm64-v8a/libhev-socks5-tunnel.so; contents:"
             find /tmp/hev -type f | head -n 40
-            exit 0
+            exit 1
           fi
-          cp "$FOUND" "$JNI/libhev-socks5-tunnel.so"
+          cp "$SRC" "$JNI/libhev-socks5-tunnel.so"
           chmod +x "$JNI/libhev-socks5-tunnel.so"
-          ls -l "$JNI/libhev-socks5-tunnel.so"
+          SIZE="$(stat -c '%s' "$JNI/libhev-socks5-tunnel.so")"
+          echo "libhev-socks5-tunnel.so: $SIZE bytes"
+          if [ "$SIZE" -lt 51200 ]; then
+            echo "::error::libhev-socks5-tunnel.so is too small ($SIZE bytes < 50 KB)"
+            exit 1
+          fi
 
       - name: Bundle Geo databases for the Android assets (best effort)
         shell: bash

@@ -44,6 +44,7 @@
 //!    block and above the profile's own rules.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use serde_yaml::{Mapping, Value};
 
@@ -313,6 +314,137 @@ pub fn merge_runtime_config_full(
 
     serde_yaml::to_string(&Value::Mapping(doc))
         .map_err(|err| format!("序列化运行时配置失败: {err}"))
+}
+
+/* ------------------------------------------------------------------------- *
+ * GeoSite graceful fallback
+ * ------------------------------------------------------------------------- */
+
+/// File name mihomo looks for when a `GEOSITE` rule or `dns.fallback-filter`
+/// entry is used.
+pub const GEOSITE_FILE_NAME: &str = "geosite.dat";
+
+/// Warning logged when the runtime config had to be neutered because the GeoSite
+/// database is absent. Mihomo otherwise aborts with
+/// `can't download GeoSite.dat: ...` *before* the proxy is up, which is exactly
+/// the failure mode that strands an upgrading user with a dead core.
+pub const GEOSITE_MISSING_WARNING: &str =
+    "未找到 geosite.dat，已临时跳过 dns.fallback-filter.geosite 以便内核顺利启动";
+
+/// Does `data_dir` contain a GeoSite database?
+///
+/// Case-insensitive on purpose: CI ships `geosite.dat`, some archives carry
+/// `GeoSite.dat`, and Linux is case-sensitive about both. A missing/unreadable
+/// directory simply means "not present" — the caller degrades gracefully.
+pub fn geosite_dat_present(data_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return false;
+    };
+
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .map(|name| name.eq_ignore_ascii_case(GEOSITE_FILE_NAME))
+            .unwrap_or(false)
+    })
+}
+
+/// Degrade a runtime config that references the GeoSite database when that
+/// database is **not** available.
+///
+/// Contract:
+///  * `geosite.dat` present in `data_dir` -> the YAML is returned **verbatim**
+///    (`fallback-filter.geosite` and every `GEOSITE` rule survive untouched).
+///    This is the normal v0.2.7 case, because the installer/portable zip ships
+///    the database and `seed_geo_files` deploys it into the run directory.
+///  * `geosite.dat` absent -> `dns.fallback-filter.geosite` is dropped and every
+///    `GEOSITE,...` rule is removed, so the core can boot without going online to
+///    fetch a database it cannot reach yet.
+///  * Anything unparsable is returned unchanged: a stale profile must never be
+///    turned into a startup failure by the fallback itself.
+pub fn strip_missing_geo_references(yaml: &str, data_dir: &Path) -> String {
+    if geosite_dat_present(data_dir) {
+        return yaml.to_string();
+    }
+
+    let Ok(mut doc) = parse_document(yaml) else {
+        return yaml.to_string();
+    };
+
+    let dropped_fallback_filter = strip_fallback_filter_geosite(&mut doc);
+    let dropped_rules = strip_geosite_rules(&mut doc);
+
+    if !dropped_fallback_filter && dropped_rules == 0 {
+        // Nothing referenced GeoSite: leave the document byte-identical so the
+        // merge stays idempotent.
+        return yaml.to_string();
+    }
+
+    log::warn!("{GEOSITE_MISSING_WARNING}");
+    if dropped_rules > 0 {
+        log::warn!("未找到 geosite.dat，已临时跳过 {dropped_rules} 条 GEOSITE 规则");
+    }
+
+    serde_yaml::to_string(&Value::Mapping(doc)).unwrap_or_else(|_| yaml.to_string())
+}
+
+/// Remove `dns.fallback-filter.geosite`. Returns whether anything changed.
+fn strip_fallback_filter_geosite(map: &mut Mapping) -> bool {
+    let Some(mut dns) = find(map, "dns")
+        .and_then(Value::as_mapping)
+        .cloned()
+    else {
+        return false;
+    };
+
+    let Some(mut filter) = find(&dns, "fallback-filter")
+        .and_then(Value::as_mapping)
+        .cloned()
+    else {
+        return false;
+    };
+
+    if find(&filter, "geosite").is_none() {
+        return false;
+    }
+
+    remove_key(&mut filter, "geosite");
+    set_key(&mut dns, "fallback-filter", Value::Mapping(filter));
+    set_key(map, "dns", Value::Mapping(dns));
+    true
+}
+
+/// Drop every `GEOSITE,...` entry from `rules:`. Returns how many were removed.
+fn strip_geosite_rules(map: &mut Mapping) -> usize {
+    let Some(rules) = find(map, "rules").and_then(Value::as_sequence).cloned() else {
+        return 0;
+    };
+
+    let total = rules.len();
+    let kept: Vec<Value> = rules
+        .into_iter()
+        .filter(|rule| !is_geosite_rule(rule))
+        .collect();
+    let dropped = total - kept.len();
+
+    if dropped > 0 {
+        set_key(map, "rules", Value::Sequence(kept));
+    }
+
+    dropped
+}
+
+/// Is this a `GEOSITE,<payload>,<target>` rule (any case, any whitespace)?
+fn is_geosite_rule(value: &Value) -> bool {
+    let Some(line) = rule_line(value) else {
+        return false;
+    };
+
+    line.split(',')
+        .next()
+        .map(|head| head.trim().eq_ignore_ascii_case("GEOSITE"))
+        .unwrap_or(false)
 }
 
 /// Parse the profile YAML into a mapping. An empty document is treated as an
@@ -2253,6 +2385,124 @@ custom-key:
             .expect("full"),
             "merge_runtime_config must stay a pure forwarder"
         );
+    }
+
+    /* -------------------- GeoSite graceful fallback --------------------- */
+
+    /// A profile/override document that references the GeoSite database in both
+    /// places mihomo honours it.
+    const GEOSITE_YAML: &str = r#"
+mixed-port: 7890
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fallback-filter:
+    geoip: true
+    ipcidr:
+      - 240.0.0.0/4
+    geosite: true
+rules:
+  - GEOSITE,cn,DIRECT
+  - DOMAIN-SUFFIX,example.com,PROXY
+  - geosite,google,PROXY
+  - MATCH,PROXY
+"#;
+
+    fn geo_temp_dir(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir()
+            .join("clash-app-proxy-geosite-tests")
+            .join(format!("{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        root
+    }
+
+    #[test]
+    fn missing_geosite_strips_the_fallback_filter_and_geosite_rules() {
+        let data = geo_temp_dir("missing");
+        assert!(!geosite_dat_present(&data));
+
+        let out = strip_missing_geo_references(GEOSITE_YAML, &data);
+        let map = parse(&out);
+
+        // `dns.fallback-filter.geosite` is gone, the rest of the block survives.
+        let dns = find(&map, "dns")
+            .and_then(Value::as_mapping)
+            .expect("dns block");
+        let filter = find(dns, "fallback-filter")
+            .and_then(Value::as_mapping)
+            .expect("fallback-filter block");
+        assert!(
+            find(filter, "geosite").is_none(),
+            "dns.fallback-filter.geosite must be dropped while geosite.dat is missing"
+        );
+        assert_eq!(
+            find(filter, "geoip").and_then(Value::as_bool),
+            Some(true),
+            "unrelated fallback-filter keys must survive"
+        );
+
+        // Every GEOSITE rule is dropped (case-insensitively), the rest is kept.
+        assert_eq!(
+            seq_at(&map, "rules"),
+            vec![
+                "DOMAIN-SUFFIX,example.com,PROXY".to_string(),
+                "MATCH,PROXY".to_string(),
+            ],
+            "only GEOSITE rules may be removed"
+        );
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn present_geosite_leaves_fallback_filter_and_rules_untouched() {
+        // Case-insensitive on purpose: archives and some CI zips ship `GeoSite.dat`.
+        let data = geo_temp_dir("present");
+        std::fs::write(data.join("GeoSite.dat"), b"synthetic-geosite-fixture")
+            .expect("write fixture");
+        assert!(geosite_dat_present(&data));
+
+        let out = strip_missing_geo_references(GEOSITE_YAML, &data);
+
+        assert_eq!(
+            out, GEOSITE_YAML,
+            "with geosite.dat present the runtime config must be byte-identical"
+        );
+        let map = parse(&out);
+        let dns = find(&map, "dns")
+            .and_then(Value::as_mapping)
+            .expect("dns block");
+        let filter = find(dns, "fallback-filter")
+            .and_then(Value::as_mapping)
+            .expect("fallback-filter block");
+        assert_eq!(
+            find(filter, "geosite").and_then(Value::as_bool),
+            Some(true),
+            "fallback-filter.geosite must be preserved"
+        );
+        assert_eq!(
+            seq_at(&map, "rules"),
+            vec![
+                "GEOSITE,cn,DIRECT".to_string(),
+                "DOMAIN-SUFFIX,example.com,PROXY".to_string(),
+                "geosite,google,PROXY".to_string(),
+                "MATCH,PROXY".to_string(),
+            ],
+            "GEOSITE rules must be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn geosite_fallback_is_a_no_op_without_any_reference() {
+        let data = geo_temp_dir("clean");
+        let out = strip_missing_geo_references(BASE_YAML, &data);
+        assert_eq!(
+            out, BASE_YAML,
+            "a config without GeoSite references must not be rewritten"
+        );
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /* -------------------- airport profile: no PROXY group ---------------- */

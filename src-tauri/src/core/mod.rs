@@ -54,6 +54,8 @@ pub use app_proxy::{
     WHITELIST_TERMINAL_RULE,
 };
 
+use app_proxy::strip_missing_geo_references;
+
 use config_manager::ConfigManager;
 use controller::ControllerClient;
 use mihomo::MihomoManager;
@@ -1512,6 +1514,16 @@ impl AppState {
             &dns,
             &override_yaml,
         )?;
+
+        // Every path that (re)writes the runtime config — profile activation,
+        // hot reload, a settings change — runs these two steps, so an upgrading
+        // user gets the bundled Geo databases deployed *before* the core reads
+        // the file, and a still-missing `geosite.dat` degrades instead of
+        // aborting the start with `can't download GeoSite.dat`.
+        let data_dir = self.config.data_dir().to_path_buf();
+        mihomo::seed_geo_files(&data_dir);
+        let merged = strip_missing_geo_references(&merged, &data_dir);
+
         let path = self.config.write_runtime_config(&merged)?;
         *lock(&self.runtime_yaml) = merged.clone();
 

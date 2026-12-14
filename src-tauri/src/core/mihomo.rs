@@ -712,7 +712,12 @@ fn find_geo_source(name: &str) -> Option<PathBuf> {
 ///
 /// Idempotent and best-effort: an existing file is never overwritten (the core
 /// may have downloaded a fresher one), and a failed copy only warns.
-pub fn seed_geo_files(data_dir: &Path) {
+///
+/// Called from two places on purpose: `MihomoManager::start` (a cold start must
+/// never lack the databases) **and** `core::AppState::refresh_runtime_config`
+/// (so a profile activation / hot reload on an upgraded install seeds
+/// `geosite.dat` / `geoip.dat` before the core reads the config).
+pub(crate) fn seed_geo_files(data_dir: &Path) {
     if std::fs::create_dir_all(data_dir).is_err() {
         return;
     }

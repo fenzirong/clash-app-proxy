@@ -407,6 +407,140 @@ jobs:
       - name: Init Android project
         run: pnpm tauri android init --ci
 
+      - name: Overlay native Android sources (VpnService + JS bridge)
+        shell: bash
+        # The generated project has no VPN service and only a bare MainActivity.
+        # Both live in android-overlay/ and are copied over the generated tree;
+        # MainActivity.kt is deliberately overwritten.
+        run: |
+          set -euo pipefail
+          DEST=src-tauri/gen/android/app/src/main/java
+          mkdir -p "$DEST/hev/htproxy" "$DEST/com/clashappproxy/app"
+          cp android-overlay/app/src/main/java/hev/htproxy/TProxyService.kt \
+             "$DEST/hev/htproxy/TProxyService.kt"
+          cp android-overlay/app/src/main/java/com/clashappproxy/app/*.kt \
+             "$DEST/com/clashappproxy/app/"
+          echo "Overlaid sources:"
+          ls -l "$DEST/hev/htproxy" "$DEST/com/clashappproxy/app"
+
+      - name: Patch AndroidManifest (VPN service + permissions)
+        shell: bash
+        run: |
+          set -euo pipefail
+          MANIFEST=src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          test -f "$MANIFEST"
+          python3 android-overlay/patch_android_manifest.py "$MANIFEST"
+          python3 -c "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1]); print('AndroidManifest.xml parses cleanly')" "$MANIFEST"
+
+      - name: Download Mihomo Android core (arm64-v8a)
+        shell: bash
+        # Without the core the APK still installs and surfaces the missing-core
+        # error instead of crashing, so a rate-limited API must not fail the job.
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          JNI=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$JNI"
+          if ! curl -fsSL \
+              -H 'User-Agent: clash-app-proxy-ci' \
+              -H 'Accept: application/vnd.github+json' \
+              'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest' \
+              -o /tmp/mihomo-android.json; then
+            echo "::warning::Mihomo release API unavailable; shipping without libmihomo.so"
+            exit 0
+          fi
+          ASSET_URL="$(jq -r '[.assets[] | select(.name | test("^mihomo-android-arm64-v8a"))][0].browser_download_url // empty' /tmp/mihomo-android.json)"
+          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
+            echo "::warning::No mihomo-android-arm64-v8a asset in the latest release"
+            exit 0
+          fi
+          echo "Bundling $ASSET_URL"
+          curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/mihomo-android.bin
+          if file -b /tmp/mihomo-android.bin | grep -qi 'gzip'; then
+            gunzip -c /tmp/mihomo-android.bin > "$JNI/libmihomo.so"
+          else
+            cp /tmp/mihomo-android.bin "$JNI/libmihomo.so"
+          fi
+          chmod +x "$JNI/libmihomo.so"
+          ls -l "$JNI/libmihomo.so"
+
+      - name: Download hev-socks5-tunnel (arm64-v8a, best effort)
+        shell: bash
+        # Full-device transparent proxying needs this library inside the APK as
+        # libhev-socks5-tunnel.so. TProxyService reports loaded=false when it is
+        # absent, so the build stays green either way.
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          JNI=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$JNI"
+          if ! curl -fsSL \
+              -H 'User-Agent: clash-app-proxy-ci' \
+              -H 'Accept: application/vnd.github+json' \
+              'https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest' \
+              -o /tmp/hev.json; then
+            echo "::warning::hev-socks5-tunnel release API unavailable"
+            exit 0
+          fi
+          ASSET_URL="$(jq -r '[.assets[] | select(.name | test("(?i)android.*\\.(aar|zip)$"))][0].browser_download_url // empty' /tmp/hev.json)"
+          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
+            ASSET_URL="$(jq -r '[.assets[] | select(.name | test("(?i)\\.(aar|zip)$"))][0].browser_download_url // empty' /tmp/hev.json)"
+          fi
+          if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
+            echo "::warning::No Android AAR/ZIP asset published; skipping transparent proxy library"
+            exit 0
+          fi
+          echo "Bundling $ASSET_URL"
+          curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/hev.bin
+          rm -rf /tmp/hev && mkdir -p /tmp/hev
+          unzip -o -q /tmp/hev.bin -d /tmp/hev || true
+          FOUND="$(find /tmp/hev -path '*arm64-v8a*' -name 'libhev-socks5-tunnel.so' | head -n1)"
+          if [ -z "$FOUND" ]; then
+            FOUND="$(find /tmp/hev -name 'libhev-socks5-tunnel.so' | head -n1)"
+          fi
+          if [ -z "$FOUND" ]; then
+            echo "::warning::Archive has no libhev-socks5-tunnel.so; contents:"
+            find /tmp/hev -type f | head -n 40
+            exit 0
+          fi
+          cp "$FOUND" "$JNI/libhev-socks5-tunnel.so"
+          chmod +x "$JNI/libhev-socks5-tunnel.so"
+          ls -l "$JNI/libhev-socks5-tunnel.so"
+
+      - name: Bundle Geo databases for the Android assets (best effort)
+        shell: bash
+        # Mihomo aborts on a GEOSITE/GEOIP rule when the databases are missing;
+        # ClashVpnService seeds them from assets/geo into its data dir on start.
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          DIR=src-tauri/gen/android/app/src/main/assets/geo
+          mkdir -p "$DIR"
+          fetch() {
+            local url="$1" out="$2"
+            if curl -fsSL --retry 2 -H 'User-Agent: clash-app-proxy-ci' "$url" -o "$out"; then
+              local size
+              size="$(stat -c '%s' "$out" 2>/dev/null || echo 0)"
+              if [ "$size" -lt 1024 ]; then
+                echo "::warning::geo data looks empty ($size bytes): $url"
+                rm -f "$out"
+                return 1
+              fi
+              echo "Bundled geo asset: $out ($size bytes)"
+              return 0
+            fi
+            rm -f "$out"
+            return 1
+          }
+          base='https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download'
+          fetch "$base/geosite.dat" "$DIR/geosite.dat" || echo "::warning::geosite.dat unavailable"
+          fetch "$base/geoip.dat" "$DIR/geoip.dat" || echo "::warning::geoip.dat unavailable"
+          fetch "$base/geoip.metadb" "$DIR/geoip.metadb" || echo "::warning::geoip.metadb unavailable"
+          fetch "$base/Country.mmdb" "$DIR/Country.mmdb" \
+            || fetch "$base/country.mmdb" "$DIR/Country.mmdb" \
+            || echo "::warning::Country.mmdb unavailable"
+          ls -l "$DIR" || true
+
       - name: Provide a signing keystore
         run: |
           set -euo pipefail

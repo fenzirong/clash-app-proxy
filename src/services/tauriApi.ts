@@ -12,9 +12,11 @@
  */
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  AndroidVpnLaunchSpec,
   AppProxyConfig,
   AppSettings,
   BackupSummary,
+  ClashAndroidBridgeApi,
   ClashConnection,
   ClashRule,
   ConnectivityTargetResult,
@@ -81,6 +83,202 @@ async function bridge<T>(
     return await mockImpl();
   }
   return invoke<T>(command, args);
+}
+
+/* ------------------------------------------------------------------------- *
+ * Android native bridge (VpnService)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * The Android host's `VpnService` bridge, or `null` on desktop / in the browser.
+ *
+ * Android cannot use the desktop core-spawn path: the OS owns the tun device, so
+ * a Kotlin `VpnService` starts the core and reports through this object. Every
+ * wrapper below checks it *first* and falls back to the Tauri IPC path when it
+ * is absent, which is what keeps desktop and `?mock` behaviour byte-identical.
+ */
+export function getAndroidBridge(): ClashAndroidBridgeApi | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = window.ClashAndroidBridge;
+  if (!candidate || typeof candidate.isAvailable !== 'function') return null;
+  return candidate.isAvailable() === true ? candidate : null;
+}
+
+/** How long `restartCore` lets the tunnel go down before it comes back up. */
+const ANDROID_RESTART_DELAY_MS = 300;
+
+/** Read a JSON object out of a bridge reply without ever throwing. */
+function parseAndroidJsonObject(raw: string | null | undefined): Record<string, unknown> {
+  if (typeof raw !== 'string' || raw.trim() === '') return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Normalized `{"ok":…,"error":…}` reply from a mutating bridge call. */
+interface AndroidBridgeOutcome {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * Interpret a bridge reply: `{"ok":true}` / `{"ok":false,"error":"…"}`.
+ *
+ * An empty or non-JSON payload carries no failure signal, so it counts as a
+ * dispatch — the status call right after it is the source of truth.
+ */
+function parseAndroidOutcome(raw: string, action: string): AndroidBridgeOutcome {
+  const record = parseAndroidJsonObject(raw);
+  if (Object.keys(record).length === 0) return { ok: true };
+
+  const ok = record.ok !== false && record.success !== false;
+  if (ok) return { ok: true };
+
+  const error =
+    typeof record.error === 'string' && record.error.trim() !== ''
+      ? record.error
+      : typeof record.message === 'string' && record.message.trim() !== ''
+        ? record.message
+        : undefined;
+
+  return { ok: false, error: error ?? `${action} 失败` };
+}
+
+/** First non-empty string among `value`s, or `undefined`. */
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim() !== '') return value;
+  }
+  return undefined;
+}
+
+/** Merge the bridge's VPN status with the local settings-derived fields. */
+async function androidCoreStatus(bridge: ClashAndroidBridgeApi): Promise<CoreStatus> {
+  const raw = parseAndroidJsonObject(bridge.getVpnStatusJson());
+  const settings = await getSettings();
+
+  const status: CoreStatus = {
+    running: raw.running === true,
+    version: firstString(raw.version) ?? '',
+    corePath: firstString(raw.corePath) ?? '',
+    // A live VpnService implies the bundled core exists on this device.
+    coreFound: raw.coreFound !== false,
+    controllerUrl: `http://127.0.0.1:${settings.controllerPort}`,
+    uptimeSeconds: typeof raw.uptimeSeconds === 'number' ? raw.uptimeSeconds : 0,
+    platform: 'android',
+  };
+
+  const lastError = firstString(raw.lastError);
+  if (lastError) status.lastError = lastError;
+
+  return status;
+}
+
+/** Turn one bridge log entry (string or `{ message }`) into a raw log line. */
+function toAndroidLogLine(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>;
+    return firstString(record.message, record.msg, record.payload, record.line) ?? '';
+  }
+  return '';
+}
+
+/** Parse `getCoreLogsJson()` into the raw line list `getCoreLogs` promises. */
+function androidCoreLogs(bridge: ClashAndroidBridgeApi): string[] {
+  const raw = bridge.getCoreLogsJson();
+  if (typeof raw !== 'string' || raw.trim() === '') return [];
+
+  const fromList = (list: unknown[]): string[] =>
+    list
+      .map((entry) => toAndroidLogLine(entry))
+      .filter((line) => line.trim() !== '');
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) return fromList(parsed);
+    if (typeof parsed === 'object' && parsed !== null) {
+      const logs = (parsed as Record<string, unknown>).logs;
+      if (Array.isArray(logs)) return fromList(logs);
+    }
+  } catch {
+    // A raw tail (`line\nline`) is still usable: split it.
+  }
+
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+}
+
+/** Map `listInstalledAppsJson()` onto `DiscoveredApp[]`. */
+function androidInstalledApps(raw: string): DiscoveredApp[] {
+  if (typeof raw !== 'string' || raw.trim() === '') return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+
+  let list: unknown[] = [];
+  if (Array.isArray(parsed)) {
+    list = parsed;
+  } else if (typeof parsed === 'object' && parsed !== null) {
+    const apps = (parsed as Record<string, unknown>).apps;
+    if (Array.isArray(apps)) list = apps;
+  }
+
+  const discovered: DiscoveredApp[] = [];
+
+  for (const entry of list) {
+    // A bare package name string is still a usable row.
+    if (typeof entry === 'string') {
+      const packageName = entry.trim();
+      if (!packageName) continue;
+      discovered.push({
+        id: `app-${packageName}`,
+        name: packageName,
+        processName: packageName,
+        executablePath: packageName,
+        isRunning: false,
+        category: 'custom',
+      });
+      continue;
+    }
+
+    if (typeof entry !== 'object' || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+
+    const processName = firstString(
+      record.processName,
+      record.packageName,
+      record.package,
+      record.name,
+    );
+    if (!processName) continue;
+
+    const app: DiscoveredApp = {
+      id: firstString(record.id) ?? `app-${processName}`,
+      name: firstString(record.name, record.label, record.appName) ?? processName,
+      processName,
+      executablePath: firstString(record.executablePath, record.packageName) ?? processName,
+      isRunning: record.isRunning === true,
+      category: firstString(record.category) ?? 'custom',
+    };
+
+    if (typeof record.pid === 'number') app.pid = record.pid;
+    const icon = firstString(record.iconDataUrl);
+    if (icon) app.iconDataUrl = icon;
+
+    discovered.push(app);
+  }
+
+  return discovered;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -904,6 +1102,41 @@ function mockCoreStatus(): CoreStatus {
   };
 }
 
+/** Preview-only mirror of `AppState::prepare_android_vpn_launch`. */
+function mockAndroidLaunchSpec(): AndroidVpnLaunchSpec {
+  const appProxy = state.appProxy;
+  const allowedPackages: string[] = [];
+  const disallowedPackages: string[] = [];
+
+  if (appProxy.enabled) {
+    for (const rule of appProxy.rules) {
+      if (!rule.enabled) continue;
+      const packageName = rule.processName?.trim();
+      if (!packageName) continue;
+
+      if (appProxy.mode === 'whitelist') {
+        if (rule.action !== 'direct' && !allowedPackages.includes(packageName)) {
+          allowedPackages.push(packageName);
+        }
+      } else if (appProxy.mode === 'blacklist') {
+        if (!disallowedPackages.includes(packageName)) disallowedPackages.push(packageName);
+      } else if (rule.action === 'direct' && !disallowedPackages.includes(packageName)) {
+        disallowedPackages.push(packageName);
+      }
+    }
+  }
+
+  return {
+    configPath: `${MOCK_DATA_DIR}\\runtime-config.yaml`,
+    dataDir: MOCK_DATA_DIR,
+    mixedPort: state.settings.mixedPort,
+    controllerPort: state.settings.controllerPort,
+    appProxyMode: appProxy.enabled ? appProxy.mode : 'override',
+    allowedPackages,
+    disallowedPackages,
+  };
+}
+
 function mockProxiesPayload(): MihomoProxiesPayload {
   const proxies: Record<string, ProxyEntry> = {};
   for (const [name, group] of Object.entries(state.groups)) proxies[name] = clone(group);
@@ -994,13 +1227,42 @@ function mockTrafficSnapshot(): TrafficSnapshot {
  * ------------------------------------------------------------------------- */
 
 export function getCoreStatus(): Promise<CoreStatus> {
+  const android = getAndroidBridge();
+  if (android) return androidCoreStatus(android);
+
   return bridge('get_core_status', {}, async () => {
     await sleep(MOCK_LATENCY_MS);
     return mockCoreStatus();
   });
 }
 
+/**
+ * Build the Android `VpnService` launch spec.
+ *
+ * A no-op on desktop, where the core is spawned directly; the Android host is
+ * the only consumer, and it needs the freshly written runtime config plus the
+ * per-app allow/deny lists before it can raise the tunnel.
+ */
+export function prepareAndroidVpnLaunch(): Promise<AndroidVpnLaunchSpec> {
+  return bridge('prepare_android_vpn_launch', {}, async () => {
+    await sleep(60);
+    return mockAndroidLaunchSpec();
+  });
+}
+
 export function startCore(): Promise<CoreStatus> {
+  const android = getAndroidBridge();
+  if (android) {
+    // Android: regenerate the config, hand it to the VpnService, then report the
+    // tunnel's own view of the core.
+    return (async () => {
+      const spec = await prepareAndroidVpnLaunch();
+      const outcome = parseAndroidOutcome(android.startVpn(JSON.stringify(spec)), '启动 VPN');
+      if (!outcome.ok) throw new Error(outcome.error);
+      return androidCoreStatus(android);
+    })();
+  }
+
   return bridge('start_core', {}, async () => {
     await sleep(420);
     state.coreRunning = true;
@@ -1010,6 +1272,15 @@ export function startCore(): Promise<CoreStatus> {
 }
 
 export function stopCore(): Promise<CoreStatus> {
+  const android = getAndroidBridge();
+  if (android) {
+    return (async () => {
+      const outcome = parseAndroidOutcome(android.stopVpn(), '停止 VPN');
+      if (!outcome.ok) throw new Error(outcome.error);
+      return androidCoreStatus(android);
+    })();
+  }
+
   return bridge('stop_core', {}, async () => {
     await sleep(320);
     state.coreRunning = false;
@@ -1019,6 +1290,17 @@ export function stopCore(): Promise<CoreStatus> {
 }
 
 export function restartCore(): Promise<CoreStatus> {
+  const android = getAndroidBridge();
+  if (android) {
+    // The platform needs a beat to tear the tun device down before the service
+    // can be bound again with a new config.
+    return (async () => {
+      android.stopVpn();
+      await sleep(ANDROID_RESTART_DELAY_MS);
+      return startCore();
+    })();
+  }
+
   return bridge('restart_core', {}, async () => {
     await sleep(700);
     state.coreRunning = true;
@@ -1070,6 +1352,23 @@ export function getAppProxyConfig(): Promise<AppProxyConfig> {
 }
 
 export function saveAppProxyConfig(config: AppProxyConfig): Promise<AppProxyConfig> {
+  const android = getAndroidBridge();
+  if (android) {
+    return (async () => {
+      // The Rust store owns the config either way; only the *transport* differs.
+      const saved = await invoke<AppProxyConfig>('save_app_proxy_config', { config });
+
+      // Android applies the allow/disallow lists in the OS, not in the core, so a
+      // live tunnel has to be rebuilt for the change to take effect.
+      const status = parseAndroidJsonObject(android.getVpnStatusJson());
+      if (status.running === true) {
+        await restartCore();
+      }
+
+      return saved;
+    })();
+  }
+
   return bridge('save_app_proxy_config', { config }, async () => {
     await sleep(MOCK_LATENCY_MS);
     state.appProxy = clone(config);
@@ -1085,6 +1384,18 @@ export function previewInjectedRules(config: AppProxyConfig): Promise<string[]> 
 }
 
 export function listDiscoveredApps(runningOnly = false): Promise<DiscoveredApp[]> {
+  const android = getAndroidBridge();
+  if (android) {
+    return (async () => {
+      const installed = androidInstalledApps(android.listInstalledAppsJson());
+      const filtered = runningOnly ? installed.filter((app) => app.isRunning) : installed;
+      if (filtered.length > 0) return filtered;
+      // An empty bridge answer means "not scanned yet", not "no apps installed":
+      // fall back to the Rust enumeration so the picker is never blank.
+      return invoke<DiscoveredApp[]>('list_discovered_apps', { runningOnly });
+    })();
+  }
+
   return bridge('list_discovered_apps', { runningOnly }, async () => {
     await sleep(260);
     const apps = state.discovered.filter((app) => (runningOnly ? app.isRunning : true));
@@ -1541,6 +1852,11 @@ function mockCoreLogLines(): string[] {
  * could not reach the core; the caller keeps its previous buffer in that case.
  */
 export function getCoreLogs(): Promise<string[]> {
+  const android = getAndroidBridge();
+  if (android) {
+    return (async () => androidCoreLogs(android))();
+  }
+
   return bridge<string[] | { logs?: unknown }>('get_core_logs', {}, async () => {
     await sleep(60);
     return mockCoreLogLines();
@@ -1948,11 +2264,13 @@ export const tauriApi = {
   isTauriRuntime,
   isMockMode,
   computeInjectedRules,
+  getAndroidBridge,
 
   getCoreStatus,
   startCore,
   stopCore,
   restartCore,
+  prepareAndroidVpnLaunch,
   getCoreLogs,
 
   getSettings,

@@ -365,6 +365,70 @@ export interface CoreStatus {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Android VPN launch spec
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Mirrors `AndroidVpnLaunchSpec` in `src-tauri/src/models.rs`.
+ *
+ * Android cannot reuse the desktop spawn path — the platform owns the tun
+ * device — so a Kotlin `VpnService` starts the bundled core itself. This is the
+ * complete spec it needs: the generated config, the data directory, the ports
+ * and the per-app allow/deny lists.
+ */
+export interface AndroidVpnLaunchSpec {
+  /** Absolute path of the freshly generated `runtime-config.yaml`. */
+  configPath: string;
+  /** Absolute path of the data directory (`profiles/`, `cores/`, `logs/`, ...). */
+  dataDir: string;
+  /** Mixed HTTP/SOCKS inbound port the core binds on loopback. */
+  mixedPort: number;
+  /** Mihomo external-controller port. */
+  controllerPort: number;
+  /**
+   * `'override' | 'whitelist' | 'blacklist'`.
+   *
+   * Always `'override'` when per-app routing is switched off.
+   */
+  appProxyMode: 'override' | 'whitelist' | 'blacklist' | string;
+  /** Packages the tunnel must carry (`whitelist` mode). */
+  allowedPackages: string[];
+  /** Packages the tunnel must skip (`blacklist` mode, or `direct` rules). */
+  disallowedPackages: string[];
+}
+
+/**
+ * The native bridge injected by the Android host, which owns the `VpnService`
+ * and the `mihomo` child process.
+ *
+ * Every method that can fail returns a JSON document
+ * (`{"ok":true}` / `{"ok":false,"error":"…"}`), so this is the only place the
+ * WebView touches Android at all. Desktop builds never define it, and every
+ * wrapper in `tauriApi.ts` falls back to the Tauri IPC path when it is absent.
+ */
+export interface ClashAndroidBridgeApi {
+  /** True once the bridge is wired up and the service can be reached. */
+  isAvailable(): boolean;
+  /** Start the `VpnService` from a serialized `AndroidVpnLaunchSpec`. */
+  startVpn(launchJson: string): string;
+  /** Tear the tunnel down and stop the core. */
+  stopVpn(): string;
+  /** JSON snapshot merged into `CoreStatus` (`running`, `version`, ...). */
+  getVpnStatusJson(): string;
+  /** JSON array of the core's recent output lines. */
+  getCoreLogsJson(): string;
+  /** JSON array of installed packages, mapped to `DiscoveredApp`. */
+  listInstalledAppsJson(): string;
+}
+
+declare global {
+  interface Window {
+    /** Present only inside the Android WebView; absent on desktop and browsers. */
+    ClashAndroidBridge?: ClashAndroidBridgeApi;
+  }
+}
+
+/* ------------------------------------------------------------------------- *
  * Mihomo data (proxies / rules / connections / traffic / logs)
  * ------------------------------------------------------------------------- */
 

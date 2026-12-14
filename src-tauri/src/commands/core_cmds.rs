@@ -16,7 +16,7 @@
 use tauri::State;
 
 use crate::core::AppState;
-use crate::models::{AppSettings, CoreStatus, ProxyMode};
+use crate::models::{AndroidVpnLaunchSpec, AppSettings, CoreStatus, ProxyMode};
 
 /// Current Mihomo core snapshot: running flag, version, binary path, controller
 /// URL and uptime. Never fails on a stopped core — it reports `running: false`.
@@ -77,4 +77,16 @@ pub async fn set_proxy_mode(
     mode: ProxyMode,
 ) -> Result<ProxyMode, String> {
     state.set_proxy_mode(mode).await
+}
+
+/// Build the launch spec an Android `VpnService` needs to start the core.
+///
+/// Regenerates `runtime-config.yaml` first, so the returned `configPath` always
+/// points at a file carrying the current settings, DNS block, user rules and
+/// per-app rules. Desktop callers simply have nothing to do with the result.
+#[tauri::command]
+pub async fn prepare_android_vpn_launch(
+    state: State<'_, AppState>,
+) -> Result<AndroidVpnLaunchSpec, String> {
+    state.prepare_android_vpn_launch().await
 }

@@ -350,6 +350,40 @@ impl CoreStatus {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Android VPN launch spec
+ * ------------------------------------------------------------------------- */
+
+/// Everything an Android host needs to build its `VpnService` and start the
+/// bundled Mihomo core as a child of it.
+///
+/// The desktop flow never uses this: it spawns `mihomo` directly and steers it
+/// over the controller API. On Android the OS owns the tun device, so the Kotlin
+/// `VpnService` has to be told — up front — where the generated config lives,
+/// which ports to bind and which packages the tunnel may or may not carry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidVpnLaunchSpec {
+    /// Absolute path of the freshly generated `runtime-config.yaml`.
+    pub config_path: String,
+    /// Absolute path of the data directory (`profiles/`, `cores/`, `logs/`, ...).
+    pub data_dir: String,
+    /// Mixed HTTP/SOCKS inbound port the core binds on loopback.
+    pub mixed_port: u16,
+    /// Mihomo external-controller port.
+    pub controller_port: u16,
+    /// `override` | `whitelist` | `blacklist`.
+    ///
+    /// Always `override` when per-app routing is switched off: the OS then has
+    /// no per-app opinion and the tunnel carries every package.
+    pub app_proxy_mode: String,
+    /// Packages the tunnel must carry (`whitelist` mode).
+    pub allowed_packages: Vec<String>,
+    /// Packages the tunnel must skip (`blacklist` mode, or `direct` rules in
+    /// `override` mode).
+    pub disallowed_packages: Vec<String>,
+}
+
+/* ------------------------------------------------------------------------- *
  * Mihomo: proxies
  * ------------------------------------------------------------------------- */
 
@@ -1063,6 +1097,37 @@ mod tests {
         let json = serde_json::to_string(&rule_provider).expect("serialize rule provider");
         assert!(json.contains("\"ruleCount\":32187"), "got {json}");
         assert!(json.contains("\"behavior\":\"domain\""));
+    }
+
+    #[test]
+    fn android_vpn_launch_spec_serializes_camel_case() {
+        let spec = AndroidVpnLaunchSpec {
+            config_path: "/data/user/0/app/files/runtime-config.yaml".to_string(),
+            data_dir: "/data/user/0/app/files".to_string(),
+            mixed_port: 7890,
+            controller_port: 9090,
+            app_proxy_mode: "whitelist".to_string(),
+            allowed_packages: vec!["com.android.chrome".to_string()],
+            disallowed_packages: vec!["com.tencent.mm".to_string()],
+        };
+        let json = serde_json::to_string(&spec).expect("serialize launch spec");
+        for key in [
+            "\"configPath\":",
+            "\"dataDir\":",
+            "\"mixedPort\":7890",
+            "\"controllerPort\":9090",
+            "\"appProxyMode\":\"whitelist\"",
+            "\"allowedPackages\":[\"com.android.chrome\"]",
+            "\"disallowedPackages\":[\"com.tencent.mm\"]",
+        ] {
+            assert!(json.contains(key), "missing {key} in {json}");
+        }
+
+        // The Kotlin bridge parses this document, so it must round-trip.
+        let parsed: AndroidVpnLaunchSpec = serde_json::from_str(&json).expect("round trip");
+        assert_eq!(parsed.allowed_packages, spec.allowed_packages);
+        assert_eq!(parsed.app_proxy_mode, "whitelist");
+        assert!(AndroidVpnLaunchSpec::default().config_path.is_empty());
     }
 
     #[test]

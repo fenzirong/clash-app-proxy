@@ -45,8 +45,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AppProxyConfig, AppSettings, BackupSummary, ConnectivityTargetResult, CoreReleaseInfo,
-    CoreStatus, DnsConfig, IpInfoResult, ProfileItem, ProxyMode, UserRule, WebDavConfig,
+    AndroidVpnLaunchSpec, AppProxyConfig, AppProxyMode, AppRuleAction, AppSettings, BackupSummary,
+    ConnectivityTargetResult, CoreReleaseInfo, CoreStatus, DnsConfig, IpInfoResult, ProfileItem,
+    ProxyMode, UserRule, WebDavConfig,
 };
 
 pub use app_proxy::{
@@ -1320,6 +1321,64 @@ async fn os_dns_returns_fake_ip(host: &str, port: u16) -> bool {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Android VpnService launch spec
+ * ------------------------------------------------------------------------- */
+
+/// Push one package name into a list, trimming it and dropping duplicates.
+///
+/// Android hands the allow/disallow lists straight to `VpnService.Builder`, and
+/// a duplicated package makes the platform rebuild the tun device twice.
+fn collect_package(packages: &mut Vec<String>, package: &str) {
+    let package = package.trim();
+    if package.is_empty() || packages.iter().any(|seen| seen == package) {
+        return;
+    }
+    packages.push(package.to_string());
+}
+
+/// Split the per-app rules into the two lists Android's `VpnService` accepts.
+///
+/// * `whitelist` (仅选中应用代理) — the tunnel carries exactly the listed apps, so
+///   every enabled non-`direct` rule becomes an allowed package.
+/// * `blacklist` (选中应用直连) — the tunnel carries everything except the listed
+///   apps, so every enabled rule is skipped, whatever its stored action says.
+/// * `override` (按应用覆盖) — the core already routes per app; only the explicit
+///   `direct` rules need an OS-level hint, because otherwise the tunnel would
+///   capture their sockets and the core would have to undo that itself.
+///
+/// A disabled per-app config yields two empty lists: no opinion at all.
+fn android_vpn_package_lists(app_proxy: &AppProxyConfig) -> (Vec<String>, Vec<String>) {
+    let mut allowed: Vec<String> = Vec::new();
+    let mut disallowed: Vec<String> = Vec::new();
+
+    if !app_proxy.enabled {
+        return (allowed, disallowed);
+    }
+
+    for rule in &app_proxy.rules {
+        if !rule.enabled {
+            continue;
+        }
+
+        match app_proxy.mode {
+            AppProxyMode::Whitelist => {
+                if rule.action != AppRuleAction::Direct {
+                    collect_package(&mut allowed, &rule.process_name);
+                }
+            }
+            AppProxyMode::Blacklist => collect_package(&mut disallowed, &rule.process_name),
+            AppProxyMode::Override => {
+                if rule.action == AppRuleAction::Direct {
+                    collect_package(&mut disallowed, &rule.process_name);
+                }
+            }
+        }
+    }
+
+    (allowed, disallowed)
+}
+
+/* ------------------------------------------------------------------------- *
  * AppState
  * ------------------------------------------------------------------------- */
 
@@ -1808,6 +1867,47 @@ impl AppState {
     /// Pure function, no I/O — powers the live rule preview in the UI.
     pub fn preview_injected_rules(&self, config: &AppProxyConfig) -> Vec<String> {
         compute_injected_rules(config)
+    }
+
+    /* --------------------------- android (VpnService) ------------------- */
+
+    /// Build the launch spec the Android host hands to its `VpnService`.
+    ///
+    /// Android cannot use the desktop spawn path: the platform owns the tun
+    /// device, so a Kotlin `VpnService` starts the bundled core as its own child
+    /// and needs the file path plus the per-app allow/deny lists up front.
+    ///
+    /// The runtime config is regenerated first — the host reads the file, not our
+    /// in-memory mirrors — so every setting, DNS block, user rule and injected
+    /// per-app rule is already merged before the tunnel comes up.
+    pub async fn prepare_android_vpn_launch(&self) -> Result<AndroidVpnLaunchSpec, String> {
+        let (_, config_path) = self.refresh_runtime_config()?;
+
+        let settings = self.settings_snapshot();
+        let app_proxy = self.app_proxy_snapshot();
+        let (allowed_packages, disallowed_packages) = android_vpn_package_lists(&app_proxy);
+
+        // Per-app routing off means "no per-app opinion": the tunnel takes
+        // everything and the wire value stays in the override vocabulary.
+        let app_proxy_mode = if app_proxy.enabled {
+            match app_proxy.mode {
+                AppProxyMode::Whitelist => "whitelist",
+                AppProxyMode::Blacklist => "blacklist",
+                AppProxyMode::Override => "override",
+            }
+        } else {
+            "override"
+        };
+
+        Ok(AndroidVpnLaunchSpec {
+            config_path: config_path.to_string_lossy().to_string(),
+            data_dir: self.config.data_dir().to_string_lossy().to_string(),
+            mixed_port: settings.mixed_port,
+            controller_port: settings.controller_port,
+            app_proxy_mode: app_proxy_mode.to_string(),
+            allowed_packages,
+            disallowed_packages,
+        })
     }
 
     /* ------------------------------ profiles ---------------------------- */
@@ -3039,6 +3139,158 @@ mod tests {
             Vec::<String>::new(),
             "a disabled config previews nothing"
         );
+    }
+
+    /* --- Android VpnService launch spec --- */
+
+    /// One Android package rule (`com.android.chrome`, ...).
+    fn android_rule(package: &str, action: AppRuleAction, enabled: bool) -> AppProxyRule {
+        AppProxyRule {
+            id: format!("app-{package}"),
+            process_name: package.to_string(),
+            process_path: None,
+            display_name: package.to_string(),
+            action,
+            target_group: None,
+            enabled,
+            match_by_path: false,
+            category: None,
+        }
+    }
+
+    fn android_config(mode: AppProxyMode, rules: Vec<AppProxyRule>) -> AppProxyConfig {
+        AppProxyConfig {
+            enabled: true,
+            mode,
+            default_proxy_group: "PROXY".to_string(),
+            apply_to_tun: true,
+            rules,
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_android_vpn_launch_whitelists_proxied_packages() {
+        let state = isolated_state("android-launch-whitelist");
+        *lock(&state.app_proxy) = android_config(
+            AppProxyMode::Whitelist,
+            vec![
+                android_rule("com.android.chrome", AppRuleAction::Proxy, true),
+                // `rule` follows the profile, so the package still rides the tunnel.
+                android_rule("org.telegram.messenger", AppRuleAction::Rule, true),
+                // Forced DIRECT — the core sends it direct, so it must not be allowed.
+                android_rule("com.tencent.mm", AppRuleAction::Direct, true),
+                // Disabled rules never reach the OS list.
+                android_rule("com.example.disabled", AppRuleAction::Proxy, false),
+            ],
+        );
+
+        let spec = state
+            .prepare_android_vpn_launch()
+            .await
+            .expect("prepare launch spec");
+
+        assert_eq!(spec.app_proxy_mode, "whitelist");
+        assert_eq!(
+            spec.allowed_packages,
+            vec![
+                "com.android.chrome".to_string(),
+                "org.telegram.messenger".to_string()
+            ],
+            "every enabled non-direct rule must be tunneled"
+        );
+        assert!(
+            spec.disallowed_packages.is_empty(),
+            "whitelist mode only speaks about allowed packages"
+        );
+
+        // The spec must describe reality: the config is on disk and the ports and
+        // data dir match the live settings.
+        let settings = state.settings_snapshot();
+        assert_eq!(spec.mixed_port, settings.mixed_port);
+        assert_eq!(spec.controller_port, settings.controller_port);
+        assert_eq!(spec.data_dir, state.config.data_dir().to_string_lossy().to_string());
+        assert!(
+            Path::new(&spec.config_path).is_file(),
+            "runtime config must already be written: {}",
+            spec.config_path
+        );
+        let yaml = std::fs::read_to_string(&spec.config_path).expect("read runtime config");
+        assert!(
+            yaml.contains("PROCESS-NAME,com.android.chrome,PROXY"),
+            "the Android host reads the injected per-app rules from this file"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_android_vpn_launch_blacklists_every_enabled_package() {
+        let state = isolated_state("android-launch-blacklist");
+        *lock(&state.app_proxy) = android_config(
+            AppProxyMode::Blacklist,
+            vec![
+                // In blacklist mode the stored action is irrelevant: the selected
+                // apps bypass the proxy even when they are marked `proxy`.
+                android_rule("com.tencent.mm", AppRuleAction::Proxy, true),
+                android_rule("com.xingin.xhs", AppRuleAction::Rule, true),
+                android_rule("com.example.disabled", AppRuleAction::Direct, false),
+            ],
+        );
+
+        let spec = state
+            .prepare_android_vpn_launch()
+            .await
+            .expect("prepare launch spec");
+
+        assert_eq!(spec.app_proxy_mode, "blacklist");
+        assert_eq!(
+            spec.disallowed_packages,
+            vec!["com.tencent.mm".to_string(), "com.xingin.xhs".to_string()],
+            "every enabled rule is skipped by the tunnel"
+        );
+        assert!(
+            spec.allowed_packages.is_empty(),
+            "blacklist mode only speaks about disallowed packages"
+        );
+        assert!(Path::new(&spec.config_path).is_file());
+    }
+
+    #[tokio::test]
+    async fn prepare_android_vpn_launch_override_only_disallows_direct_rules() {
+        let state = isolated_state("android-launch-override");
+        *lock(&state.app_proxy) = android_config(
+            AppProxyMode::Override,
+            vec![
+                android_rule("com.android.chrome", AppRuleAction::Proxy, true),
+                android_rule("com.tencent.mm", AppRuleAction::Direct, true),
+            ],
+        );
+
+        let spec = state
+            .prepare_android_vpn_launch()
+            .await
+            .expect("prepare launch spec");
+        assert_eq!(spec.app_proxy_mode, "override");
+        assert!(spec.allowed_packages.is_empty());
+        assert_eq!(spec.disallowed_packages, vec!["com.tencent.mm".to_string()]);
+
+        // A disabled per-app config carries no OS-level opinion at all.
+        let mut disabled = android_config(AppProxyMode::Whitelist, vec![android_rule(
+            "com.android.chrome",
+            AppRuleAction::Proxy,
+            true,
+        )]);
+        disabled.enabled = false;
+        *lock(&state.app_proxy) = disabled;
+
+        let spec = state
+            .prepare_android_vpn_launch()
+            .await
+            .expect("prepare launch spec");
+        assert_eq!(
+            spec.app_proxy_mode, "override",
+            "a disabled per-app config reports the neutral mode"
+        );
+        assert!(spec.allowed_packages.is_empty());
+        assert!(spec.disallowed_packages.is_empty());
     }
 
     #[test]

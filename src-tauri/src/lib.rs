@@ -148,6 +148,7 @@ pub fn run() {
             commands::core_cmds::update_settings,
             commands::core_cmds::set_system_proxy,
             commands::core_cmds::set_proxy_mode,
+            commands::core_cmds::prepare_android_vpn_launch,
             // ---- per-app proxy (flagship) -------------------------------
             commands::app_proxy_cmds::get_app_proxy_config,
             commands::app_proxy_cmds::save_app_proxy_config,

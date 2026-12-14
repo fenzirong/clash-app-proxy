@@ -70,6 +70,146 @@ pub const WHITELIST_TERMINAL_RULE: &str = "MATCH,DIRECT";
 /// `find-process-mode` value required for per-app routing.
 pub const FIND_PROCESS_MODE: &str = "always";
 
+/// **Loopback guard** — the three rules that must sit at the absolute top of
+/// `rules:`, above every `PROCESS-NAME` / `PROCESS-PATH` / `PROCESS-PATH-REGEX`
+/// line.
+///
+/// Multi-process desktop apps (Antigravity, VS Code, JetBrains IDEs, Docker
+/// Desktop, …) split into a UI process and a language/worker process that talk
+/// to each other over `127.0.0.1:<port>` or `::1:<port>`. Mihomo decides the
+/// route **per connection**, and the rule list stops at the first match — so a
+/// `PROCESS-NAME,Antigravity.exe,PROXY` line sitting at position 1 also captured
+/// the connection the UI made to its *own* `language_server_windows_x64.exe`
+/// and shipped the loopback traffic to a remote proxy server. The IDE then
+/// hangs on "starting language server" while the proxy log fills with
+/// `127.0.0.1` CONNECTs.
+///
+/// Keeping the guard above the per-app block is therefore not cosmetic: those
+/// three lines are the only thing that makes local IPC keep working while the
+/// same executable is being proxied for its *external* traffic.
+///
+/// `no-resolve` matters for the CIDR forms: without it Mihomo would try to
+/// resolve whatever hostname is involved before comparing, which defeats the
+/// purpose (and produces DNS noise) for an address that is already an IP.
+pub const LOOPBACK_GUARD_RULES: [&str; 3] = [
+    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+    "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "DOMAIN,localhost,DIRECT",
+];
+
+/// [`LOOPBACK_GUARD_RULES`] as owned lines, ready to be prepended.
+pub fn loopback_guard_rules() -> Vec<String> {
+    LOOPBACK_GUARD_RULES
+        .iter()
+        .map(|line| (*line).to_string())
+        .collect()
+}
+
+/// Helper binaries a main process spawns that must share its route.
+///
+/// Antigravity ships its language servers as standalone executables
+/// (`language_server_windows_x64.exe`, …) started from the app's own folder, and
+/// Steam delegates every network request to `steamwebhelper.exe`. Matching only
+/// the launcher leaves the helpers unrouted, so the UI is proxied while the
+/// process that actually fetches the content is not.
+///
+/// The lookup is keyed by the **lower-cased** process name and returns the
+/// canonical casing Mihomo should match against.
+pub fn companion_processes(process_lower: &str) -> &'static [&'static str] {
+    match process_lower {
+        "antigravity.exe" => &[
+            "language_server_windows_x64.exe",
+            "language_server_windows_arm64.exe",
+        ],
+        "antigravity" => &["language_server_linux_x64", "language_server_linux_arm64"],
+        "steam.exe" => &["steamwebhelper.exe"],
+        _ => &[],
+    }
+}
+
+/// Directories that identify a *container* rather than a product, so a
+/// `PROCESS-PATH-REGEX` anchored on them would sweep in unrelated software
+/// (`C:\Windows\System32\…`, `C:\Program Files\…`, `/usr/bin/…`).
+const GENERIC_PARENT_DIRS: [&str; 14] = [
+    "windows",
+    "system32",
+    "syswow64",
+    "program files",
+    "program files (x86)",
+    "programs",
+    "bin",
+    "usr",
+    "local",
+    "desktop",
+    "downloads",
+    "temp",
+    "appdata",
+    "roaming",
+];
+
+/// Escape a literal filesystem directory for use inside a Mihomo regex rule.
+///
+/// Backslashes are doubled (a Windows path must reach the regex engine as
+/// `\\`) and every other metacharacter is neutralised, so `C:\Program Files
+/// (x86)\App` can never turn into a group or a wildcard.
+fn escape_regex_dir(dir: &str) -> String {
+    let mut out = String::with_capacity(dir.len() * 2);
+    for ch in dir.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Build a `PROCESS-PATH-REGEX` pattern that covers **every** binary inside the
+/// directory a rule's executable lives in — the app's own install folder.
+///
+/// Returns `None` when the parent directory is not a dedicated app folder:
+/// generic containers (`C:\Windows\System32`, `/usr/bin`, `…\Downloads`), a
+/// drive root (`C:\`), an empty parent, or a directory containing a comma (which
+/// Mihomo would read as the next rule field and reject).
+fn app_install_regex(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parent = Path::new(trimmed).parent()?;
+    let dir = parent.to_string_lossy();
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return None;
+    }
+
+    // Last path component: `C:\Apps\Antigravity` -> `Antigravity`. A trailing
+    // separator yields an empty component, which is exactly how a drive root
+    // ("C:\") is rejected.
+    let last = dir.rsplit(['\\', '/']).next().unwrap_or_default();
+    if last.is_empty() || last.ends_with(':') {
+        return None;
+    }
+    let lower = last.to_ascii_lowercase();
+    if GENERIC_PARENT_DIRS.contains(&lower.as_str()) {
+        return None;
+    }
+
+    // A comma would be parsed as a field separator by Mihomo's rule matcher.
+    if dir.contains(',') {
+        return None;
+    }
+
+    // `[\\/]` accepts both separators, `(?i)` makes the match case-insensitive
+    // on Windows, `^` anchors at the start of the full executable path and `.*`
+    // covers the binary (and any nested sub-directory inside the app folder).
+    Some(format!(r"(?i)^{}[\\/].*", escape_regex_dir(dir)))
+}
+
 /* ------------------------------------------------------------------------- *
  * Rule injection
  * ------------------------------------------------------------------------- */
@@ -103,6 +243,16 @@ pub fn compute_injected_rules(config: &AppProxyConfig) -> Vec<String> {
 
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+
+    // The loopback guard is unconditionally the first thing in the list. It is
+    // seeded before the per-app loop and de-duplicated through the same `seen`
+    // set, so it can never be pushed twice no matter how often the config is
+    // merged.
+    for guard in LOOPBACK_GUARD_RULES {
+        if seen.insert(guard.to_string()) {
+            lines.push(guard.to_string());
+        }
+    }
 
     for rule in &config.rules {
         if !rule.enabled {
@@ -147,6 +297,35 @@ pub fn compute_injected_rules(config: &AppProxyConfig) -> Vec<String> {
         let line = format!("{field},{value},{target}");
         if seen.insert(line.clone()) {
             lines.push(line);
+        }
+
+        // A `PROCESS-PATH` match is already exhaustive: the user pinned one
+        // binary, so neither the companion helpers nor the install-folder
+        // sweep may widen it behind their back.
+        if use_path {
+            continue;
+        }
+
+        // 1. Companion helpers: the language server / renderer / helper exe a
+        //    multi-process app spawns. Right after the main rule so the group
+        //    is contiguous and readable.
+        for helper in companion_processes(&value.to_ascii_lowercase()) {
+            let helper_line = format!("PROCESS-NAME,{helper},{target}");
+            if seen.insert(helper_line.clone()) {
+                lines.push(helper_line);
+            }
+        }
+
+        // 2. Everything else inside the app's own install folder. Antigravity
+        //    keeps its language server under
+        //    `...\Antigravity\resources\app\...`, i.e. a *sub*-directory of the
+        //    folder the launcher lives in, so anchoring on the parent covers
+        //    it without listing each helper by hand.
+        if let Some(pattern) = path.and_then(app_install_regex) {
+            let regex_line = format!("PROCESS-PATH-REGEX,{pattern},{target}");
+            if seen.insert(regex_line.clone()) {
+                lines.push(regex_line);
+            }
         }
     }
 
@@ -222,10 +401,18 @@ pub fn compute_user_rules(rules: &[UserRule]) -> Vec<String> {
 ///
 /// When `settings.tun_enabled`:
 ///  * `tun.enable: true`, `tun.stack`, `tun.auto-route`, `tun.auto-detect-interface`
-///  * `tun.include-process` (whitelist) or `tun.exclude-process` (blacklist) when
-///    `app_proxy.enabled && app_proxy.apply_to_tun`
+///  * `tun.strict-route: true`, `tun.dns-hijack`, `tun.route-exclude-address`
+///  * `dns.enable: true` (a hijacked `any:53` query only works with the internal
+///    resolver running)
 ///
-/// When `app_proxy.enabled`, the per-app rules are prepended to `rules:`.
+/// `tun.include-process` / `tun.exclude-process` are deliberately **not**
+/// written: the shipping Mihomo build has no such fields and silently ignores
+/// them (see [`UNSUPPORTED_TUN_KEYS`]). Per-app scoping comes from
+/// `find-process-mode: always` plus the process rules.
+///
+/// When `app_proxy.enabled`, the loopback guard and the per-app rules are
+/// prepended to `rules:` — in that order, because a `PROCESS-NAME` line above
+/// the guard would route `127.0.0.1` through the proxy.
 ///
 /// The function is idempotent: `merge(merge(x))` equals `merge(x)`.
 ///
@@ -308,8 +495,12 @@ pub fn merge_runtime_config_full(
         Value::from(FIND_PROCESS_MODE),
     );
 
-    apply_tun_block(&mut doc, settings, app_proxy);
-    apply_dns_block(&mut doc, dns);
+    apply_tun_block(&mut doc, settings);
+    // Mihomo hijacks port 53 through the TUN interface (`dns-hijack`), but a
+    // hijacked query is only answered when the internal DNS server is running.
+    // With `dns.enable: false` the tunnel comes up and every lookup inside it
+    // stalls, so "TUN on" implies "DNS on".
+    apply_dns_block(&mut doc, dns, settings.tun_enabled);
     apply_rules(&mut doc, app_proxy, user_rules)?;
 
     serde_yaml::to_string(&Value::Mapping(doc))
@@ -537,19 +728,30 @@ fn deep_merge_mapping(base: &mut Mapping, over: &Mapping) {
 /// this function owns are always rewritten to the same value, which keeps the
 /// merge idempotent. When `enable` is false the block is only neutered (if the
 /// profile had one) instead of being deleted, mirroring the `tun:` behaviour.
-fn apply_dns_block(map: &mut Mapping, dns: &DnsConfig) {
+/// Patch the `dns:` block.
+///
+/// `force_enable` is set whenever TUN is on: the tunnel hijacks `any:53`, and a
+/// hijacked query is answered only by Mihomo's own DNS server. Turning DNS off
+/// while TUN is up yields a core that is "running" but cannot resolve anything
+/// inside the tunnel, so the switch is overridden (with a warning) rather than
+/// honoured into a broken state.
+fn apply_dns_block(map: &mut Mapping, dns: &DnsConfig, force_enable: bool) {
     let has_block = find(map, "dns").is_some();
     let mut block = find(map, "dns")
         .and_then(|value| value.as_mapping())
         .cloned()
         .unwrap_or_default();
 
-    if !dns.enable {
+    if !dns.enable && !force_enable {
         if has_block {
             set_key(&mut block, "enable", Value::from(false));
             set_key(map, "dns", Value::Mapping(block));
         }
         return;
+    }
+
+    if !dns.enable {
+        log::warn!("TUN 已开启，DNS 被强制启用（Mihomo 需要内部 DNS 才能响应 dns-hijack 的 any:53 查询）");
     }
 
     set_key(&mut block, "enable", Value::from(true));
@@ -587,7 +789,32 @@ fn apply_dns_block(map: &mut Mapping, dns: &DnsConfig) {
     // profile's own `dns:` block, an old saved `dns-config.json`) has been merged.
     ensure_respect_rules_nameserver(&mut block, dns);
 
+    // Enabling DNS on TUN's behalf is only useful if there is a resolver to
+    // answer with; a block carrying `enable: true` and no `nameserver` makes
+    // Mihomo fall back to an empty resolver set.
+    if force_enable && !dns.enable {
+        ensure_hijack_nameserver(&mut block);
+    }
+
     set_key(map, "dns", Value::Mapping(block));
+}
+
+/// Guarantee a usable `nameserver` when DNS was force-enabled on TUN's behalf.
+fn ensure_hijack_nameserver(block: &mut Mapping) {
+    if has_non_blank_entry(find(block, "nameserver")) {
+        return;
+    }
+
+    let fallback: Vec<String> = RESPECT_RULES_FALLBACK_NAMESERVER
+        .iter()
+        .map(|ns| (*ns).to_string())
+        .collect();
+
+    log::warn!("TUN 需要 DNS 但未配置 nameserver，已补全为 {fallback:?}");
+    set_key(block, "nameserver", seq_of(&fallback));
+    if !has_non_blank_entry(find(block, "default-nameserver")) {
+        set_key(block, "default-nameserver", seq_of(&fallback));
+    }
 }
 
 /// Fallback resolvers used when `respect-rules` is on but nothing usable was
@@ -648,22 +875,64 @@ fn ensure_respect_rules_nameserver(block: &mut Mapping, dns: &DnsConfig) {
     set_key(block, "proxy-server-nameserver", seq_of(&cleaned));
 }
 
+/// Keys older releases wrote into `tun:` that the shipping Mihomo build does
+/// **not** implement.
+///
+/// Verified against `Mihomo Meta v1.19.33` (the binary bundled with Clash
+/// Verge): the `tun:` decoder has no `include-process` / `exclude-process` field
+/// at all — the strings `include-process`, `IncludeProcess` and
+/// `exclude-process` do not occur anywhere in the executable, while its
+/// neighbours (`include-uid`, `include-package`, `dns-hijack`,
+/// `strict-route`, `route-exclude-address`) do. `mihomo -t` therefore prints
+/// `test is successful` and the key is **silently dropped** — the worst
+/// possible outcome, because the UI claims "per-app TUN scoping" while TUN
+/// happily routes everything.
+///
+/// Desktop per-app scoping is already fully covered by
+/// `find-process-mode: always` + the `PROCESS-NAME` / `PROCESS-PATH` /
+/// `PROCESS-PATH-REGEX` rules, so these keys are stripped instead of being
+/// emitted as decoration.
+const UNSUPPORTED_TUN_KEYS: [&str; 2] = ["include-process", "exclude-process"];
+
+/// DNS hijack targets: plain UDP and TCP port 53 on every interface, so a
+/// hard-coded resolver inside an application cannot escape the tunnel.
+const TUN_DNS_HIJACK: [&str; 2] = ["any:53", "tcp://any:53"];
+
+/// Addresses the TUN route must never touch.
+///
+/// `127.0.0.0/8` / `::1` belong to the host: routing them through the tunnel
+/// breaks every local IPC channel — IDE language servers, Docker, local
+/// databases, `localhost` admin panels — and is the second half of the
+/// Antigravity failure (the first half being the missing rule guard).
+const TUN_ROUTE_EXCLUDE_ADDRESS: [&str; 2] = ["127.0.0.0/8", "::1/128"];
+
 /// Patch the `tun:` block.
-fn apply_tun_block(map: &mut Mapping, settings: &AppSettings, app_proxy: &AppProxyConfig) {
+///
+/// Always enforced when TUN is on: `enable`, `stack`, `auto-route`,
+/// `auto-detect-interface`, `strict-route`, `dns-hijack`,
+/// `route-exclude-address`. `strict-route` makes the OS-level route the only
+/// path out (no leak when an app binds its own socket), and the DNS hijack +
+/// `route-exclude-address` pair is what keeps `any:53` hijackable without
+/// swallowing loopback.
+fn apply_tun_block(map: &mut Mapping, settings: &AppSettings) {
     let has_tun = find(map, "tun").is_some();
     let mut tun = match find(map, "tun").and_then(|value| value.as_mapping()) {
         Some(existing) => existing.clone(),
         None => Mapping::new(),
     };
 
+    // Whatever the switch says, the dead keys never survive: a profile copied
+    // from an older version would otherwise keep advertising scoping that the
+    // core ignores.
+    for key in UNSUPPORTED_TUN_KEYS {
+        remove_key(&mut tun, key);
+    }
+
     if !settings.tun_enabled {
         // TUN switched off in the GUI: honour the profile's other tun keys but
-        // make sure the inbound cannot silently stay enabled, and drop stale
-        // per-app scoping from a previous session.
+        // make sure the inbound cannot silently stay enabled.
         if has_tun {
             set_key(&mut tun, "enable", Value::from(false));
-            remove_key(&mut tun, "include-process");
-            remove_key(&mut tun, "exclude-process");
             set_key(map, "tun", Value::Mapping(tun));
         }
         return;
@@ -677,61 +946,19 @@ fn apply_tun_block(map: &mut Mapping, settings: &AppSettings, app_proxy: &AppPro
     );
     set_key(&mut tun, "auto-route", Value::from(true));
     set_key(&mut tun, "auto-detect-interface", Value::from(true));
-
-    let scoped_to_tun = app_proxy.enabled && app_proxy.apply_to_tun;
-
-    let include = if scoped_to_tun && app_proxy.mode == AppProxyMode::Whitelist {
-        collect_processes(app_proxy, true)
-    } else {
-        Vec::new()
-    };
-    let exclude = if scoped_to_tun && app_proxy.mode == AppProxyMode::Blacklist {
-        collect_processes(app_proxy, false)
-    } else {
-        Vec::new()
-    };
-
-    // Each mode only owns its own list; the other one is always removed so a
-    // stale value can never cross over after a mode switch.
-    if include.is_empty() {
-        remove_key(&mut tun, "include-process");
-    } else {
-        set_key(&mut tun, "include-process", seq_of(&include));
-    }
-    if exclude.is_empty() {
-        remove_key(&mut tun, "exclude-process");
-    } else {
-        set_key(&mut tun, "exclude-process", seq_of(&exclude));
-    }
+    set_key(&mut tun, "strict-route", Value::from(true));
+    set_key(
+        &mut tun,
+        "dns-hijack",
+        seq_of(&TUN_DNS_HIJACK.map(str::to_string)),
+    );
+    set_key(
+        &mut tun,
+        "route-exclude-address",
+        seq_of(&TUN_ROUTE_EXCLUDE_ADDRESS.map(str::to_string)),
+    );
 
     set_key(map, "tun", Value::Mapping(tun));
-}
-
-/// Process names for `tun.include-process` / `tun.exclude-process`.
-///
-/// `whitelist` skips apps explicitly set to `direct` (they are not proxied, so
-/// including them would be misleading); `blacklist` takes every enabled entry.
-fn collect_processes(app_proxy: &AppProxyConfig, skip_direct: bool) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = Vec::new();
-
-    for rule in &app_proxy.rules {
-        if !rule.enabled {
-            continue;
-        }
-        if skip_direct && rule.action == AppRuleAction::Direct {
-            continue;
-        }
-        let name = rule.process_name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        if seen.insert(name.to_string()) {
-            out.push(name.to_string());
-        }
-    }
-
-    out
 }
 
 /// Prepend the injected per-app rules, then the user rules, and normalise the
@@ -773,6 +1000,18 @@ fn apply_rules(
 
     let user_block_has_match = user_block.iter().any(|line| is_terminal_match(line));
 
+    // When per-app routing is off but the user hand-wrote rules, the loopback
+    // guard still has to be there: a user rule like `PROCESS-NAME,Antigravity.exe,
+    // PROXY` (or a `DOMAIN-SUFFIX` line for an app that also opens a local
+    // socket) captures `127.0.0.1` exactly the same way. `compute_injected_rules`
+    // already seeds the guard, so this only fills the gap left by an empty
+    // per-app block.
+    let guard: Vec<String> = if injected.is_empty() && !user_block.is_empty() {
+        loopback_guard_rules()
+    } else {
+        Vec::new()
+    };
+
     let mut rules: Vec<String> = Vec::new();
 
     if !injected.is_empty() {
@@ -782,29 +1021,26 @@ fn apply_rules(
             // drop it rather than emit a dead rule.
             profile_rules.retain(|line| !is_terminal_match(line));
         }
-
-        // Strip the block a previous merge already prepended. Without this,
-        // re-merging a generated runtime config doubles every per-app rule.
-        let injected_set: HashSet<&str> = injected.iter().map(String::as_str).collect();
-        profile_rules.retain(|line| !injected_set.contains(line.as_str()));
-
-        rules.extend(injected);
     }
 
-    if !user_block.is_empty() {
+    if !user_block.is_empty() && user_block_has_match {
         // A user MATCH rule shadows whatever the profile ends with, so the
         // profile's own terminal MATCH is dropped as a dead rule.
-        if user_block_has_match {
-            profile_rules.retain(|line| !is_terminal_match(line));
-        }
+        profile_rules.retain(|line| !is_terminal_match(line));
+    }
 
-        // Same fold as the per-app block: the user block is authoritative and is
-        // re-prepended on every merge, so a copy left over from the previous run
-        // (or a hand-written duplicate in the profile) must not survive below it.
-        let user_set: HashSet<&str> = user_block.iter().map(String::as_str).collect();
-        profile_rules.retain(|line| !user_set.contains(line.as_str()));
+    // Order: loopback guard -> per-app block -> user block -> profile rules.
+    // Everything is collected first so a single retain pass can drop the copy a
+    // previous merge (or a hand-written duplicate) left in the profile — that is
+    // what keeps re-merging idempotent instead of stacking a second copy of the
+    // guard and of every `PROCESS-NAME` line.
+    rules.extend(guard);
+    rules.extend(injected);
+    rules.extend(user_block);
 
-        rules.extend(user_block);
+    if !rules.is_empty() {
+        let emitted: HashSet<&str> = rules.iter().map(String::as_str).collect();
+        profile_rules.retain(|line| !emitted.contains(line.as_str()));
     }
 
     rules.extend(profile_rules);
@@ -1276,6 +1512,18 @@ rules:
         }
     }
 
+    /// The lines `rules:` must start with: the loopback guard, then `rest`.
+    fn guarded(rest: Vec<String>) -> Vec<String> {
+        let mut out = loopback_guard_rules();
+        out.extend(rest);
+        out
+    }
+
+    /// `rules:` of a merged document, as plain lines.
+    fn rules_at(map: &Mapping) -> Vec<String> {
+        seq_at(map, "rules")
+    }
+
     /* ------------------------ injection: disabled --------------------- */
 
     #[test]
@@ -1294,12 +1542,13 @@ rules:
 
         assert_eq!(
             lines,
-            vec![
+            guarded(vec![
                 "PROCESS-NAME,chrome.exe,PROXY".to_string(),
                 "PROCESS-NAME,steam.exe,DIRECT".to_string(),
+                "PROCESS-NAME,steamwebhelper.exe,DIRECT".to_string(),
                 "PROCESS-NAME,qbittorrent.exe,REJECT".to_string(),
                 "PROCESS-NAME,Telegram.exe,AUTO".to_string(),
-            ],
+            ]),
             "override mode must keep order, honour targets and skip rule/disabled entries"
         );
     }
@@ -1343,7 +1592,7 @@ rules:
         };
         assert_eq!(
             compute_injected_rules(&cfg),
-            vec![WHITELIST_TERMINAL_RULE.to_string()]
+            guarded(vec![WHITELIST_TERMINAL_RULE.to_string()])
         );
     }
 
@@ -1355,13 +1604,16 @@ rules:
 
         assert_eq!(
             lines,
-            vec![
+            guarded(vec![
                 "PROCESS-NAME,chrome.exe,DIRECT".to_string(),
                 "PROCESS-NAME,Code.exe,DIRECT".to_string(),
+                // steam.exe is selected for bypass; its rename helper follows it
+                // with the same (forced DIRECT) target.
                 "PROCESS-NAME,steam.exe,DIRECT".to_string(),
+                "PROCESS-NAME,steamwebhelper.exe,DIRECT".to_string(),
                 "PROCESS-NAME,qbittorrent.exe,DIRECT".to_string(),
                 "PROCESS-NAME,Telegram.exe,DIRECT".to_string(),
-            ],
+            ]),
             "every enabled selection must bypass the proxy, including action=rule"
         );
         assert!(!lines.iter().any(|line| line.starts_with("MATCH")));
@@ -1390,12 +1642,12 @@ rules:
         let lines = compute_injected_rules(&cfg);
         assert_eq!(
             lines,
-            vec![
+            guarded(vec![
                 "PROCESS-PATH,C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe,PROXY"
                     .to_string(),
                 "PROCESS-NAME,blank.exe,PROXY".to_string(),
                 "PROCESS-NAME,missing.exe,PROXY".to_string(),
-            ],
+            ]),
             "matchByPath without a usable path must degrade to PROCESS-NAME"
         );
     }
@@ -1413,7 +1665,8 @@ rules:
         };
         assert_eq!(
             compute_injected_rules(&cfg),
-            vec!["PROCESS-NAME,chrome.exe,PROXY".to_string()]
+            guarded(vec!["PROCESS-NAME,chrome.exe,PROXY".to_string()]),
+            "/usr/bin is a generic container, so no PROCESS-PATH-REGEX may be emitted"
         );
     }
 
@@ -1430,7 +1683,7 @@ rules:
         };
         assert_eq!(
             compute_injected_rules(&cfg),
-            vec![format!("PROCESS-NAME,a.exe,{FALLBACK_GROUP}")]
+            guarded(vec![format!("PROCESS-NAME,a.exe,{FALLBACK_GROUP}")])
         );
 
         let cfg = AppProxyConfig {
@@ -1439,7 +1692,7 @@ rules:
         };
         assert_eq!(
             compute_injected_rules(&cfg),
-            vec!["PROCESS-NAME,a.exe,节点选择".to_string()]
+            guarded(vec!["PROCESS-NAME,a.exe,节点选择".to_string()])
         );
     }
 
@@ -1458,8 +1711,227 @@ rules:
         };
         assert_eq!(
             compute_injected_rules(&cfg),
-            vec!["PROCESS-NAME,chrome.exe,PROXY".to_string()]
+            guarded(vec!["PROCESS-NAME,chrome.exe,PROXY".to_string()])
         );
+    }
+
+    /* --------------- multi-process apps (Antigravity et al.) ---------- */
+
+    const ANTIGRAVITY_PATH: &str =
+        "C:\\Users\\fzh\\AppData\\Local\\Programs\\Antigravity\\Antigravity.exe";
+
+    fn antigravity_config() -> AppProxyConfig {
+        AppProxyConfig {
+            enabled: true,
+            mode: AppProxyMode::Override,
+            default_proxy_group: "PROXY".to_string(),
+            apply_to_tun: true,
+            rules: vec![AppProxyRule {
+                id: "app-antigravity".to_string(),
+                process_name: "Antigravity.exe".to_string(),
+                process_path: Some(ANTIGRAVITY_PATH.to_string()),
+                display_name: "Antigravity".to_string(),
+                action: AppRuleAction::Proxy,
+                target_group: None,
+                enabled: true,
+                match_by_path: false,
+                category: Some(AppCategory::Custom),
+            }],
+        }
+    }
+
+    #[test]
+    fn loopback_guard_sits_strictly_above_the_antigravity_rule() {
+        let lines = compute_injected_rules(&antigravity_config());
+
+        assert_eq!(
+            &lines[..3],
+            &LOOPBACK_GUARD_RULES.map(str::to_string),
+            "the guard must own the first three slots: {lines:?}"
+        );
+        let main = lines
+            .iter()
+            .position(|line| line == "PROCESS-NAME,Antigravity.exe,PROXY")
+            .expect("the antigravity rule itself must still be emitted");
+
+        for guard in LOOPBACK_GUARD_RULES {
+            let at = lines
+                .iter()
+                .position(|line| line.as_str() == guard)
+                .unwrap_or_else(|| panic!("missing guard line {guard}"));
+            assert!(
+                at < main,
+                "{guard} must be evaluated before the per-app rule ({at} !< {main}): {lines:?}"
+            );
+        }
+
+        // Nothing above the guard, ever: rule 0 is the IPv4 loopback block.
+        assert!(
+            lines.iter().take(3).all(|line| {
+                line.starts_with("IP-CIDR,")
+                    || line.starts_with("IP-CIDR6,")
+                    || line.starts_with("DOMAIN,localhost,")
+            }),
+            "no PROCESS-* line may precede the guard: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn antigravity_emits_companion_and_install_dir_rules() {
+        let lines = compute_injected_rules(&antigravity_config());
+
+        assert_eq!(lines[3], "PROCESS-NAME,Antigravity.exe,PROXY");
+        assert_eq!(
+            lines[4], "PROCESS-NAME,language_server_windows_x64.exe,PROXY",
+            "the Windows x64 language server must follow the launcher"
+        );
+        assert_eq!(
+            lines[5], "PROCESS-NAME,language_server_windows_arm64.exe,PROXY",
+            "the Windows arm64 language server must follow the launcher"
+        );
+        assert_eq!(
+            lines[6],
+            "PROCESS-PATH-REGEX,(?i)^C:\\\\Users\\\\fzh\\\\AppData\\\\Local\\\\Programs\\\\\
+             Antigravity[\\\\/].*,PROXY",
+            "the whole install folder must be covered, backslashes escaped"
+        );
+        assert_eq!(lines.len(), 7, "nothing else may be injected: {lines:?}");
+    }
+
+    #[test]
+    fn generic_install_dirs_never_get_a_path_regex() {
+        for path in [
+            "C:\\Windows\\System32\\notepad.exe",
+            "C:\\Program Files\\app.exe",
+            "C:\\Users\\fzh\\Downloads\\setup.exe",
+            "/usr/bin/curl",
+            "/",
+            "C:\\tool.exe",
+            "   ",
+        ] {
+            assert!(
+                app_install_regex(path).is_none(),
+                "{path} is a generic container (or no path at all) and must not sweep a regex"
+            );
+        }
+
+        let dedicated = app_install_regex("C:\\Apps\\Antigravity\\Antigravity.exe")
+            .expect("a dedicated app folder must produce a regex");
+        assert!(dedicated.starts_with("(?i)^C:\\\\Apps\\\\Antigravity"), "{dedicated}");
+        assert!(dedicated.ends_with("[\\\\/].*"), "{dedicated}");
+    }
+
+    #[test]
+    fn install_dir_regex_escapes_metacharacters_and_rejects_commas() {
+        let pattern = app_install_regex("C:\\Apps\\My.App (Beta)+\\app.exe")
+            .expect("a dedicated app folder must produce a regex");
+        assert!(pattern.contains("My\\.App \\(Beta\\)\\+"), "{pattern}");
+
+        assert!(
+            app_install_regex("C:\\Apps\\Weird, Inc\\app.exe").is_none(),
+            "a comma would be read as the next rule field and must be refused"
+        );
+    }
+
+    #[test]
+    fn companion_lookup_covers_known_multi_process_apps() {
+        assert_eq!(
+            companion_processes("antigravity.exe"),
+            &[
+                "language_server_windows_x64.exe",
+                "language_server_windows_arm64.exe"
+            ]
+        );
+        assert_eq!(
+            companion_processes("antigravity"),
+            &["language_server_linux_x64", "language_server_linux_arm64"]
+        );
+        assert_eq!(companion_processes("steam.exe"), &["steamwebhelper.exe"]);
+        assert!(companion_processes("chrome.exe").is_empty());
+    }
+
+    #[test]
+    fn antigravity_merge_is_idempotent_and_stays_guarded() {
+        let settings = tun_settings();
+        let cfg = antigravity_config();
+
+        let first = merge_runtime_config(BASE_YAML, &settings, &cfg).expect("first merge");
+        let second = merge_runtime_config(&first, &settings, &cfg).expect("second merge");
+        assert_eq!(first, second, "re-merging must be a no-op");
+
+        let rules = rules_at(&parse(&second));
+        assert_eq!(&rules[..3], &LOOPBACK_GUARD_RULES.map(str::to_string));
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|line| line.as_str() == "PROCESS-NAME,Antigravity.exe,PROXY")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|line| line.starts_with("PROCESS-PATH-REGEX,"))
+                .count(),
+            1,
+            "the install-dir regex must not stack: {rules:?}"
+        );
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|line| line.as_str() == LOOPBACK_GUARD_RULES[0])
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn tun_forces_dns_enable_but_only_while_tun_is_on() {
+        let merged = merge_runtime_config_full(
+            BASE_YAML,
+            &tun_settings(),
+            &antigravity_config(),
+            &[],
+            &dns_off(),
+            "",
+        )
+        .expect("merge must succeed");
+        let doc = parse(&merged);
+        let dns = find(&doc, "dns")
+            .and_then(|value| value.as_mapping())
+            .expect("dns block must exist");
+
+        assert_eq!(
+            bool_at(dns, "enable"),
+            Some(true),
+            "a hijacked any:53 query needs the internal resolver"
+        );
+        assert!(
+            !seq_at(dns, "nameserver").is_empty(),
+            "a forced-on DNS block must still carry a resolver"
+        );
+
+        // TUN off: the switch is honoured again.
+        let merged = merge_runtime_config_full(
+            BASE_YAML,
+            &AppSettings::default(),
+            &antigravity_config(),
+            &[],
+            &dns_off(),
+            "",
+        )
+        .expect("merge must succeed");
+        let doc = parse(&merged);
+        // TUN off + DNS off: nothing may force the resolver back on. When the
+        // profile carries no `dns:` block the merger writes none at all.
+        if let Some(dns) = find(&doc, "dns").and_then(|value| value.as_mapping()) {
+            assert_eq!(bool_at(dns, "enable"), Some(false));
+        } else {
+            assert!(
+                find(&doc, "dns").is_none(),
+                "no dns block may be synthesised while DNS stays off"
+            );
+        }
     }
 
     /* ---------------------- merge: enforced keys --------------------- */
@@ -1538,12 +2010,13 @@ rules:
         // "内核启动后意外退出".
         assert_eq!(
             seq_at(&doc, "rules"),
-            vec![
+            guarded(vec![
                 "PROCESS-NAME,chrome.exe,DIRECT".to_string(),
                 "PROCESS-NAME,steam.exe,DIRECT".to_string(),
+                "PROCESS-NAME,steamwebhelper.exe,DIRECT".to_string(),
                 "PROCESS-NAME,qbittorrent.exe,REJECT".to_string(),
                 "PROCESS-NAME,Telegram.exe,DIRECT".to_string(),
-            ]
+            ])
         );
     }
 
@@ -1577,15 +2050,16 @@ rules:
 
         assert_eq!(
             rules,
-            vec![
+            guarded(vec![
                 "PROCESS-NAME,chrome.exe,PROXY".to_string(),
                 "PROCESS-NAME,steam.exe,DIRECT".to_string(),
+                "PROCESS-NAME,steamwebhelper.exe,DIRECT".to_string(),
                 "PROCESS-NAME,qbittorrent.exe,REJECT".to_string(),
                 "PROCESS-NAME,Telegram.exe,AUTO".to_string(),
                 "DOMAIN-SUFFIX,google.com,PROXY".to_string(),
                 "GEOIP,CN,DIRECT".to_string(),
                 "MATCH,PROXY".to_string(),
-            ],
+            ]),
             "injected rules must sit on top; override mode keeps the profile MATCH"
         );
     }
@@ -1602,15 +2076,16 @@ rules:
 
         assert_eq!(
             rules,
-            vec![
+            guarded(vec![
                 "PROCESS-NAME,chrome.exe,PROXY".to_string(),
                 "PROCESS-NAME,steam.exe,DIRECT".to_string(),
+                "PROCESS-NAME,steamwebhelper.exe,DIRECT".to_string(),
                 "PROCESS-NAME,qbittorrent.exe,REJECT".to_string(),
                 "PROCESS-NAME,Telegram.exe,AUTO".to_string(),
                 WHITELIST_TERMINAL_RULE.to_string(),
                 "DOMAIN-SUFFIX,google.com,PROXY".to_string(),
                 "GEOIP,CN,DIRECT".to_string(),
-            ],
+            ]),
             "MATCH,DIRECT must be prepended (so it wins) and the profile MATCH dropped"
         );
         assert_eq!(
@@ -1634,9 +2109,12 @@ rules:
             Some("MATCH,PROXY"),
             "blacklist must not touch the profile fallback"
         );
-        assert!(rules[..5]
+        // The guard still owns the first three slots — a blacklist that routed
+        // loopback through the proxy would break local IPC just as badly.
+        assert_eq!(&rules[..3], &LOOPBACK_GUARD_RULES.map(str::to_string));
+        assert!(rules[3..9]
             .iter()
-            .all(|line| line.ends_with(",DIRECT") && line.starts_with("PROCESS-NAME,")));
+            .all(|line| line.starts_with("PROCESS-NAME,") && line.ends_with(",DIRECT")));
     }
 
     #[test]
@@ -1698,56 +2176,95 @@ rules:
         assert_eq!(text_at(&tun, "stack").as_deref(), Some("gvisor"));
         assert_eq!(bool_at(&tun, "auto-route"), Some(true));
         assert_eq!(bool_at(&tun, "auto-detect-interface"), Some(true));
+        assert_eq!(bool_at(&tun, "strict-route"), Some(true));
+        assert_eq!(
+            seq_at(&tun, "dns-hijack"),
+            vec!["any:53".to_string(), "tcp://any:53".to_string()]
+        );
+        assert_eq!(
+            seq_at(&tun, "route-exclude-address"),
+            vec!["127.0.0.0/8".to_string(), "::1/128".to_string()]
+        );
     }
 
     #[test]
-    fn merge_tun_whitelist_sets_include_process() {
+    fn merge_tun_never_emits_dead_process_scoping_keys() {
+        // `tun.include-process` / `tun.exclude-process` do not exist in the
+        // shipping Mihomo build (verified against v1.19.33: neither the yaml tag
+        // nor the Go field name is present in the binary) — writing them produced
+        // a config that passes `mihomo -t` while scoping nothing. Both modes must
+        // therefore stay out of `tun:` and let the process rules do the work.
+        for mode in [
+            AppProxyMode::Whitelist,
+            AppProxyMode::Blacklist,
+            AppProxyMode::Override,
+        ] {
+            let merged = merge_runtime_config(BASE_YAML, &tun_settings(), &config(mode, true))
+                .expect("merge must succeed");
+            let tun = tun_at(&parse(&merged));
+
+            assert!(
+                find(&tun, "include-process").is_none(),
+                "{mode:?}: include-process must never be written"
+            );
+            assert!(
+                find(&tun, "exclude-process").is_none(),
+                "{mode:?}: exclude-process must never be written"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_tun_strips_stale_process_keys_from_the_profile() {
+        let base = "tun:\n  enable: true\n  include-process: [old.exe]\n  exclude-process: [gone.exe]\n";
         let merged = merge_runtime_config(
-            BASE_YAML,
+            base,
             &tun_settings(),
             &config(AppProxyMode::Whitelist, true),
         )
         .expect("merge must succeed");
         let tun = tun_at(&parse(&merged));
 
-        assert_eq!(
-            seq_at(&tun, "include-process"),
-            vec![
-                "chrome.exe".to_string(),
-                "Code.exe".to_string(),
-                "qbittorrent.exe".to_string(),
-                "Telegram.exe".to_string(),
-            ],
-            "whitelist includes every enabled app except action=direct ones"
-        );
-        assert!(
-            find(&tun, "exclude-process").is_none(),
-            "the two lists are mutually exclusive per mode"
-        );
+        assert!(find(&tun, "include-process").is_none());
+        assert!(find(&tun, "exclude-process").is_none());
     }
 
     #[test]
-    fn merge_tun_blacklist_sets_exclude_process() {
+    fn merge_tun_whitelist_scopes_via_rules_not_tun_keys() {
+        let merged = merge_runtime_config(
+            BASE_YAML,
+            &tun_settings(),
+            &config(AppProxyMode::Whitelist, true),
+        )
+        .expect("merge must succeed");
+        let doc = parse(&merged);
+        let rules = rules_at(&doc);
+
+        // Whitelist stays fail-closed: the terminal rule is still there and every
+        // selected app is still above it.
+        assert!(rules.contains(&"PROCESS-NAME,chrome.exe,PROXY".to_string()));
+        assert!(rules.contains(&"PROCESS-NAME,Telegram.exe,AUTO".to_string()));
+        // The terminal rule closes the *injected* block; profile rules follow it,
+        // exactly as before, and remain unreachable for unselected apps.
+        assert!(rules.contains(&WHITELIST_TERMINAL_RULE.to_string()));
+        assert!(find(&tun_at(&doc), "include-process").is_none());
+    }
+
+    #[test]
+    fn merge_tun_blacklist_scopes_via_rules_not_tun_keys() {
         let merged = merge_runtime_config(
             BASE_YAML,
             &tun_settings(),
             &config(AppProxyMode::Blacklist, true),
         )
         .expect("merge must succeed");
-        let tun = tun_at(&parse(&merged));
+        let doc = parse(&merged);
+        let rules = rules_at(&doc);
 
-        assert_eq!(
-            seq_at(&tun, "exclude-process"),
-            vec![
-                "chrome.exe".to_string(),
-                "Code.exe".to_string(),
-                "steam.exe".to_string(),
-                "qbittorrent.exe".to_string(),
-                "Telegram.exe".to_string(),
-            ],
-            "blacklist excludes every enabled selection"
-        );
-        assert!(find(&tun, "include-process").is_none());
+        // Blacklist rewrites every selection to DIRECT, above the profile fallback.
+        assert!(rules.contains(&"PROCESS-NAME,chrome.exe,DIRECT".to_string()));
+        assert_eq!(rules.last().map(String::as_str), Some("MATCH,PROXY"));
+        assert!(find(&tun_at(&doc), "exclude-process").is_none());
     }
 
     #[test]
@@ -1868,7 +2385,12 @@ rules:
             "unrelated profile rules must be preserved verbatim"
         );
         assert_eq!(
-            rules.first().map(String::as_str),
+            &rules[..3],
+            &LOOPBACK_GUARD_RULES.map(str::to_string),
+            "the guard owns the top of the list"
+        );
+        assert_eq!(
+            rules.get(3).map(String::as_str),
             Some("PROCESS-NAME,chrome.exe,PROXY"),
             "the surviving copy must sit in the prepended block (top priority)"
         );
@@ -1959,10 +2481,11 @@ rules:
 
         assert_eq!(
             rules,
-            vec![
+            guarded(vec![
                 // 1. per-app block
                 "PROCESS-NAME,chrome.exe,PROXY".to_string(),
                 "PROCESS-NAME,steam.exe,DIRECT".to_string(),
+                "PROCESS-NAME,steamwebhelper.exe,DIRECT".to_string(),
                 "PROCESS-NAME,qbittorrent.exe,REJECT".to_string(),
                 "PROCESS-NAME,Telegram.exe,AUTO".to_string(),
                 // 2. user rules
@@ -1971,8 +2494,8 @@ rules:
                 // 3. profile rules, with the now-dead terminal MATCH dropped
                 "DOMAIN-SUFFIX,google.com,PROXY".to_string(),
                 "GEOIP,CN,DIRECT".to_string(),
-            ],
-            "order must be per-app -> user -> profile"
+            ]),
+            "order must be guard -> per-app -> user -> profile"
         );
     }
 
@@ -1994,7 +2517,8 @@ rules:
                 "GEOIP,CN,DIRECT".to_string(),
                 "MATCH,PROXY".to_string(),
             ],
-            "a non-MATCH rule without a payload must not be injected"
+            "a non-MATCH rule without a payload must not be injected (and an empty \
+             user block needs no loopback guard)"
         );
 
         let merged = merge_full(
@@ -2005,7 +2529,14 @@ rules:
             "",
         );
         let rules = seq_at(&parse(&merged), "rules");
-        assert_eq!(rules[0], "DOMAIN,ads.example,REJECT");
+        // The guard is prepended even when the per-app block is empty: the user's
+        // own DOMAIN/PROCESS rule must not capture `127.0.0.1` either.
+        assert_eq!(
+            &rules[..3],
+            &LOOPBACK_GUARD_RULES.map(str::to_string),
+            "user rules alone still require the loopback guard"
+        );
+        assert_eq!(rules[3], "DOMAIN,ads.example,REJECT");
         assert_eq!(
             rules.last().map(String::as_str),
             Some("MATCH,PROXY"),
@@ -2059,7 +2590,8 @@ rules:
                 .count(),
             1
         );
-        assert_eq!(rules[0], "DOMAIN-SUFFIX,example.com,DIRECT");
+        assert_eq!(&rules[..3], &LOOPBACK_GUARD_RULES.map(str::to_string));
+        assert_eq!(rules[3], "DOMAIN-SUFFIX,example.com,DIRECT");
     }
 
     /* ------------------------------- DNS ------------------------------ */

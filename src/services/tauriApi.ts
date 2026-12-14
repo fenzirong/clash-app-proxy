@@ -317,6 +317,73 @@ function detectPlatform(): string {
  * ------------------------------------------------------------------------- */
 
 /**
+ * Loopback guard — mirrors `LOOPBACK_GUARD_RULES` in `core/app_proxy.rs`.
+ *
+ * Multi-process apps (Antigravity, VS Code, Docker Desktop, …) talk to their own
+ * helper executables over `127.0.0.1:<port>`. Because the injected block is
+ * prepended and Clash stops at the first match, these three lines must stay
+ * ABOVE every `PROCESS-*` line, or the IDE's local IPC gets shipped to the
+ * remote proxy and the language server never starts.
+ */
+export const LOOPBACK_GUARD_RULES: readonly string[] = [
+  'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve',
+  'IP-CIDR6,::1/128,DIRECT,no-resolve',
+  'DOMAIN,localhost,DIRECT',
+];
+
+/** Mirrors `companion_processes()` in `core/app_proxy.rs` (keys are lower-case). */
+const COMPANION_PROCESSES: Record<string, readonly string[]> = {
+  'antigravity.exe': ['language_server_windows_x64.exe', 'language_server_windows_arm64.exe'],
+  antigravity: ['language_server_linux_x64', 'language_server_linux_arm64'],
+  'steam.exe': ['steamwebhelper.exe'],
+};
+
+/** Mirrors `GENERIC_PARENT_DIRS`: containers, never a single product folder. */
+const GENERIC_PARENT_DIRS = new Set([
+  'windows',
+  'system32',
+  'syswow64',
+  'program files',
+  'program files (x86)',
+  'programs',
+  'bin',
+  'usr',
+  'local',
+  'desktop',
+  'downloads',
+  'temp',
+  'appdata',
+  'roaming',
+]);
+
+/**
+ * Mirrors `app_install_regex()`: a `PROCESS-PATH-REGEX` pattern anchored on the
+ * executable's own install folder, or `null` when that folder is a generic
+ * container / drive root (where the sweep would hit unrelated software).
+ */
+export function appInstallRegex(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return null;
+
+  const sep = /[\\/]/;
+  let end = trimmed.length - 1;
+  while (end > 0 && sep.test(trimmed[end])) end -= 1;
+
+  const cut = Math.max(trimmed.lastIndexOf('\\', end), trimmed.lastIndexOf('/', end));
+  if (cut <= 0) return null;
+
+  const dir = trimmed.slice(0, cut);
+  const leaf = dir.slice(Math.max(dir.lastIndexOf('\\'), dir.lastIndexOf('/')) + 1);
+  if (!leaf || leaf.endsWith(':')) return null;
+  if (GENERIC_PARENT_DIRS.has(leaf.toLowerCase())) return null;
+  // A comma would be parsed as the next rule field by the core.
+  if (dir.includes(',')) return null;
+
+  const escaped = dir.replace(/[\\^$.*+?()[\]{}|]/g, (ch) => (ch === '\\' ? '\\\\' : `\\${ch}`));
+  return `(?i)^${escaped}[\\\\/].*`;
+}
+
+/**
  * Compute the `PROCESS-NAME` / `PROCESS-PATH` rules that the core engine
  * prepends to `rules:` in the generated runtime config.
  *
@@ -328,6 +395,11 @@ function detectPlatform(): string {
  *                                       PREPENDED, that terminal match shadows the profile fallback.
  *  - `blacklist` (选中应用直连)        -> every selected app becomes `DIRECT`; profile fallback untouched.
  *
+ * The loopback guard is always emitted first, then each app's own line, then its
+ * companion helpers (`language_server_*`, `steamwebhelper.exe`) and finally a
+ * `PROCESS-PATH-REGEX` covering the rest of the install folder — so every child
+ * binary of a multi-process app is routed the same way as its launcher.
+ *
  * @returns rule lines in match order (highest priority first).
  */
 export function computeInjectedRules(config: AppProxyConfig): string[] {
@@ -336,6 +408,12 @@ export function computeInjectedRules(config: AppProxyConfig): string[] {
   const fallbackGroup = config.defaultProxyGroup?.trim() || 'PROXY';
   const lines: string[] = [];
   const seen = new Set<string>();
+
+  for (const guard of LOOPBACK_GUARD_RULES) {
+    if (seen.has(guard)) continue;
+    seen.add(guard);
+    lines.push(guard);
+  }
 
   for (const rule of config.rules) {
     if (!rule.enabled) continue;
@@ -364,9 +442,29 @@ export function computeInjectedRules(config: AppProxyConfig): string[] {
     if (!target) continue;
 
     const line = `${field},${value},${target}`;
-    if (seen.has(line)) continue;
-    seen.add(line);
-    lines.push(line);
+    if (!seen.has(line)) {
+      seen.add(line);
+      lines.push(line);
+    }
+
+    // A pinned `PROCESS-PATH` is exhaustive on purpose: no widening.
+    if (usePath) continue;
+
+    for (const helper of COMPANION_PROCESSES[value.toLowerCase()] ?? []) {
+      const helperLine = `PROCESS-NAME,${helper},${target}`;
+      if (seen.has(helperLine)) continue;
+      seen.add(helperLine);
+      lines.push(helperLine);
+    }
+
+    const pattern = rule.processPath ? appInstallRegex(rule.processPath) : null;
+    if (pattern) {
+      const regexLine = `PROCESS-PATH-REGEX,${pattern},${target}`;
+      if (!seen.has(regexLine)) {
+        seen.add(regexLine);
+        lines.push(regexLine);
+      }
+    }
   }
 
   if (config.mode === 'whitelist') {
@@ -1156,18 +1254,10 @@ function mockRuntimeConfigYaml(): string {
   const listBlock = (items: string[], indent = '    '): string =>
     items.length === 0 ? ' []' : `\n${items.map((item) => `${indent}- ${item}`).join('\n')}`;
 
-  const tunInclude =
-    appProxy.enabled && appProxy.applyToTun && s.tunEnabled && appProxy.mode === 'whitelist'
-      ? appProxy.rules
-          .filter((rule) => rule.enabled && rule.action !== 'direct')
-          .map((rule) => rule.processName)
-      : [];
-
-  const tunExclude =
-    appProxy.enabled && appProxy.applyToTun && s.tunEnabled && appProxy.mode === 'blacklist'
-      ? appProxy.rules.filter((rule) => rule.enabled).map((rule) => rule.processName)
-      : [];
-
+  // `tun.include-process` / `tun.exclude-process` are NOT rendered: the shipping
+  // Mihomo build has no such fields and drops them silently, so the preview would
+  // be advertising scoping that never happens. Desktop per-app routing comes from
+  // `find-process-mode: always` + the process rules above.
   // In whitelist mode the injected block already ends with MATCH,DIRECT, which —
   // because the block is prepended — intentionally shadows the profile fallback.
   const effectiveRules =
@@ -1190,8 +1280,18 @@ function mockRuntimeConfigYaml(): string {
     `  enable: ${s.tunEnabled}`,
     `  stack: ${s.tunStack}`,
     '  auto-route: true',
-    `  include-process:${listBlock(tunInclude)}`,
-    `  exclude-process:${listBlock(tunExclude)}`,
+    '  auto-detect-interface: true',
+    '  strict-route: true',
+    '  dns-hijack:',
+    '    - any:53',
+    '    - tcp://any:53',
+    '  route-exclude-address:',
+    '    - 127.0.0.0/8',
+    '    - ::1/128',
+    'dns:',
+    // TUN hijacks any:53; without the internal resolver a hijacked query dies,
+    // which is why the Rust merger forces `dns.enable: true` whenever TUN is on.
+    `  enable: ${s.tunEnabled || state.dnsConfig.enable ? 'true' : 'false'}`,
     'proxy-groups:',
     ...Object.keys(state.groups)
       .filter((group) => group !== 'DIRECT' && group !== 'REJECT')

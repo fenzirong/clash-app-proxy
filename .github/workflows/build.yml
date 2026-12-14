@@ -54,13 +54,17 @@ jobs:
       - name: Download Mihomo core (windows-amd64)
         shell: pwsh
         # A rate-limited GitHub API must never break a release build: the app
-        # falls back to a user-provided core when none is bundled.
+        # falls back to a user-provided core when none is bundled. The token is
+        # still passed because anonymous queries 403 on shared runner IPs.
         continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path src-tauri/resources | Out-Null
           try {
             $headers = @{ 'User-Agent' = 'clash-app-proxy-ci'; 'Accept' = 'application/vnd.github+json' }
+            if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN" }
             $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest' -Headers $headers
 
             $asset = $release.assets | Where-Object { $_.name -match '^mihomo-windows-amd64-v[0-9.]+\.zip$' } | Select-Object -First 1
@@ -240,12 +244,20 @@ jobs:
       - name: Download Mihomo core (linux-amd64)
         shell: bash
         continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
           mkdir -p src-tauri/resources
-          if ! curl -fsSL \
+          # Authenticated so the shared runner IP is not limited to 60 req/h.
+          AUTH=()
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            AUTH=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+          fi
+          if ! curl -fsSL --retry 6 --retry-all-errors --retry-delay 3 \
               -H 'User-Agent: clash-app-proxy-ci' \
               -H 'Accept: application/vnd.github+json' \
+              "${AUTH[@]}" \
               'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest' \
               -o /tmp/mihomo-release.json; then
             echo "::warning::Could not query the Mihomo release API (rate limited?). Continuing without a bundled core."
@@ -261,7 +273,8 @@ jobs:
             exit 0
           fi
 
-          curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/mihomo.gz
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 3 \
+            -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/mihomo.gz
           gunzip -c /tmp/mihomo.gz > src-tauri/resources/mihomo
           chmod +x src-tauri/resources/mihomo
           ./src-tauri/resources/mihomo -v || echo "::warning::mihomo -v failed (non-fatal)"
@@ -481,15 +494,37 @@ jobs:
         # Fatal on purpose: an APK without `libmihomo.so` cannot proxy anything, so
         # a renamed asset, a rate-limited API or a truncated gunzip has to break
         # the job instead of quietly shipping a core-less build.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           JNI=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$JNI"
-          curl -fsSL \
-            -H 'User-Agent: clash-app-proxy-ci' \
-            -H 'Accept: application/vnd.github+json' \
-            'https://api.github.com/repos/MetaCubeX/mihomo/releases/latest' \
-            -o /tmp/mihomo-android.json
+
+          # Anonymous api.github.com traffic is capped at 60 req/h per IP and the
+          # hosted runners share their egress addresses, so an unauthenticated
+          # query comes back 403 (that is exactly what failed v0.3.3). Every call
+          # below carries the workflow token and is retried with backoff.
+          TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+          if [ -z "$TOKEN" ]; then
+            echo "::error::GITHUB_TOKEN is empty; the release API would be rate limited"
+            exit 1
+          fi
+          AUTH=(-H "Authorization: Bearer ${TOKEN}")
+          RETRY=(--retry 6 --retry-all-errors --retry-delay 3 --retry-max-time 120)
+
+          RELEASE_API='https://api.github.com/repos/MetaCubeX/mihomo/releases/latest'
+          if ! curl -fsSL "${RETRY[@]}" \
+              -H 'User-Agent: clash-app-proxy-ci' \
+              -H 'Accept: application/vnd.github+json' \
+              "${AUTH[@]}" \
+              "$RELEASE_API" -o /tmp/mihomo-android.json; then
+            echo "::error::Could not query $RELEASE_API; last response body:"
+            curl -sS -H 'User-Agent: clash-app-proxy-ci' "${AUTH[@]}" "$RELEASE_API" \
+              | head -c 500 || true
+            exit 1
+          fi
+
           ASSET_URL="$(jq -r '[.assets[] | select(.name | test("^mihomo-android-arm64-v8-v[0-9.]+\\.gz$"))][0].browser_download_url // empty' /tmp/mihomo-android.json)"
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
             ASSET_URL="$(jq -r '[.assets[] | select(.name | test("^mihomo-android-arm64-v8.*\\.gz$"))][0].browser_download_url // empty' /tmp/mihomo-android.json)"
@@ -500,7 +535,24 @@ jobs:
             exit 1
           fi
           echo "Bundling $ASSET_URL"
-          curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/mihomo-android.bin
+
+          # Resolve the asset id and pull the binary through the API endpoint: it
+          # accepts the token and redirects to a signed object URL, while the bare
+          # browser_download_url can answer 403 to anonymous callers.
+          ASSET_NAME="${ASSET_URL##*/}"
+          ASSET_ID="$(jq -r --arg n "$ASSET_NAME" '[.assets[] | select(.name == $n)][0].id // empty' /tmp/mihomo-android.json)"
+          if [ -n "$ASSET_ID" ] && [ "$ASSET_ID" != "null" ]; then
+            curl -fsSL "${RETRY[@]}" \
+              -H 'User-Agent: clash-app-proxy-ci' \
+              -H 'Accept: application/octet-stream' \
+              "${AUTH[@]}" \
+              "https://api.github.com/repos/MetaCubeX/mihomo/releases/assets/${ASSET_ID}" \
+              -o /tmp/mihomo-android.bin
+          else
+            echo "::warning::asset id unavailable, falling back to browser_download_url"
+            curl -fsSL "${RETRY[@]}" -H 'User-Agent: clash-app-proxy-ci' \
+              "$ASSET_URL" -o /tmp/mihomo-android.bin
+          fi
           case "$ASSET_URL" in
             *.gz) gunzip -c /tmp/mihomo-android.bin > "$JNI/libmihomo.so" ;;
             *)    cp /tmp/mihomo-android.bin "$JNI/libmihomo.so" ;;
@@ -517,15 +569,34 @@ jobs:
         shell: bash
         # TUN traffic is dropped without this library, so the exact AAR asset, the
         # `jni/arm64-v8a` entry inside it and the final size are all enforced.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           JNI=src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$JNI"
-          curl -fsSL \
-            -H 'User-Agent: clash-app-proxy-ci' \
-            -H 'Accept: application/vnd.github+json' \
-            'https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest' \
-            -o /tmp/hev.json
+
+          # Same rate-limit hazard as the Mihomo download: authenticate and retry.
+          TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+          if [ -z "$TOKEN" ]; then
+            echo "::error::GITHUB_TOKEN is empty; the release API would be rate limited"
+            exit 1
+          fi
+          AUTH=(-H "Authorization: Bearer ${TOKEN}")
+          RETRY=(--retry 6 --retry-all-errors --retry-delay 3 --retry-max-time 120)
+
+          RELEASE_API='https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/latest'
+          if ! curl -fsSL "${RETRY[@]}" \
+              -H 'User-Agent: clash-app-proxy-ci' \
+              -H 'Accept: application/vnd.github+json' \
+              "${AUTH[@]}" \
+              "$RELEASE_API" -o /tmp/hev.json; then
+            echo "::error::Could not query $RELEASE_API; last response body:"
+            curl -sS -H 'User-Agent: clash-app-proxy-ci' "${AUTH[@]}" "$RELEASE_API" \
+              | head -c 500 || true
+            exit 1
+          fi
+
           ASSET_URL="$(jq -r '[.assets[] | select(.name == "hev-socks5-tunnel.aar")][0].browser_download_url // empty' /tmp/hev.json)"
           if [ -z "$ASSET_URL" ] || [ "$ASSET_URL" = "null" ]; then
             echo "::error::hev-socks5-tunnel.aar is not published in the latest release; published assets:"
@@ -533,7 +604,19 @@ jobs:
             exit 1
           fi
           echo "Bundling $ASSET_URL"
-          curl -fsSL -H 'User-Agent: clash-app-proxy-ci' "$ASSET_URL" -o /tmp/hev-socks5-tunnel.aar
+          ASSET_ID="$(jq -r '[.assets[] | select(.name == "hev-socks5-tunnel.aar")][0].id // empty' /tmp/hev.json)"
+          if [ -n "$ASSET_ID" ] && [ "$ASSET_ID" != "null" ]; then
+            curl -fsSL "${RETRY[@]}" \
+              -H 'User-Agent: clash-app-proxy-ci' \
+              -H 'Accept: application/octet-stream' \
+              "${AUTH[@]}" \
+              "https://api.github.com/repos/heiher/hev-socks5-tunnel/releases/assets/${ASSET_ID}" \
+              -o /tmp/hev-socks5-tunnel.aar
+          else
+            echo "::warning::asset id unavailable, falling back to browser_download_url"
+            curl -fsSL "${RETRY[@]}" -H 'User-Agent: clash-app-proxy-ci' \
+              "$ASSET_URL" -o /tmp/hev-socks5-tunnel.aar
+          fi
           rm -rf /tmp/hev && mkdir -p /tmp/hev
           unzip -o -q /tmp/hev-socks5-tunnel.aar -d /tmp/hev
           SRC=/tmp/hev/jni/arm64-v8a/libhev-socks5-tunnel.so

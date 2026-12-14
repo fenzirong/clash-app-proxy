@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Idempotently patch a Tauri-generated AndroidManifest.xml for the Clash VPN overlay.
 
-The Tauri template declares no VPN service and leaves `extractNativeLibs` unset,
-so the bundled `libmihomo.so` / `libhev-socks5-tunnel.so` would never be unpacked
-and `VpnService` would never be bindable. This script adds exactly what is missing
-and is safe to re-run: it never duplicates a permission, service, intent-filter or
-property, and leaves unrelated nodes untouched.
+The Tauri template declares no VPN service, so `VpnService` would never be
+bindable. This script adds exactly what is missing and is safe to re-run: it never
+duplicates a permission, service, intent-filter or property, and leaves unrelated
+nodes untouched.
+
+Native-library extraction is **not** configured here any more: `libmihomo.so` has
+to be unpacked to a real filesystem path so the service can execute it, but AGP 8
+fails packaging when `android:extractNativeLibs` is set explicitly and demands
+`android.packagingOptions.jniLibs.useLegacyPackaging` instead. That option lives in
+`patch_packaging_options.py`; a stale attribute is stripped here.
 
 Usage:
     python3 android-overlay/patch_android_manifest.py <path/to/AndroidManifest.xml> [service-name]
@@ -148,10 +153,20 @@ def patch(manifest_path: Path, service_name: str = DEFAULT_SERVICE_NAME) -> "lis
 
     app = ensure_application(root)
 
-    for attribute, value in (("extractNativeLibs", "true"), ("usesCleartextTraffic", "true")):
-        if app.get(_a(attribute)) != value:
-            app.set(_a(attribute), value)
-            changes.append(f"~ application {attribute}={value}")
+    # `android:extractNativeLibs="true"` used to be injected here so the bundled
+    # `libmihomo.so` is unpacked to a real path the VpnService can execute.
+    # AGP 8 refuses that explicit attribute ("android:extractNativeLibs is set to
+    # \"true\" in AndroidManifest.xml ... set
+    # android.packagingOptions.jniLibs.useLegacyPackaging instead"), so the intent
+    # now lives in the Gradle build script (`patch_packaging_options.py`) and any
+    # stale attribute is stripped here.
+    if app.get(_a("extractNativeLibs")) is not None:
+        del app.attrib[_a("extractNativeLibs")]
+        changes.append("~ application extractNativeLibs removed (moved to Gradle)")
+
+    if app.get(_a("usesCleartextTraffic")) != "true":
+        app.set(_a("usesCleartextTraffic"), "true")
+        changes.append("~ application usesCleartextTraffic=true")
 
     service, created = ensure_service(app, service_name)
     if created:

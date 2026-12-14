@@ -432,6 +432,22 @@ jobs:
           python3 android-overlay/patch_android_manifest.py "$MANIFEST"
           python3 -c "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1]); print('AndroidManifest.xml parses cleanly')" "$MANIFEST"
 
+      - name: Enable legacy native-lib packaging (AGP 8)
+        shell: bash
+        # `libmihomo.so` is executed as a subprocess by the VPN service, so it has
+        # to be extracted to a real filesystem path. AGP 8 aborts packaging when
+        # `android:extractNativeLibs="true"` is in the manifest and requires
+        # `android.packagingOptions.jniLibs.useLegacyPackaging` instead.
+        run: |
+          set -euo pipefail
+          GRADLE="$(ls src-tauri/gen/android/app/build.gradle.kts src-tauri/gen/android/app/build.gradle 2>/dev/null | head -n1 || true)"
+          if [ -z "$GRADLE" ]; then
+            echo "::error::No app/build.gradle(.kts) in the generated Android project"
+            exit 1
+          fi
+          python3 android-overlay/patch_packaging_options.py "$GRADLE"
+          grep -n 'useLegacyPackaging' "$GRADLE"
+
       - name: Harden R8 / ProGuard rules (JNI + @JavascriptInterface)
         shell: bash
         # Release builds minify with R8. Without these keeps, the class that

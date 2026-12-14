@@ -3,15 +3,18 @@
 //! Discovery order (first hit wins), all relative to well-known locations so a
 //! portable "unzip and run" install works without configuration:
 //!
-//! 0. the registered Tauri resource directory (`register_resource_dir`, called
+//! 0. the application data directory and its `cores/` subdirectory — this is
+//!    where an in-app upgrade installs the new binary, so it has to outrank the
+//!    bundled copy; otherwise "更新内核" would download a newer core and then keep
+//!    launching the older one from the bundle forever
+//! 1. the registered Tauri resource directory (`register_resource_dir`, called
 //!    from `lib.rs` setup) plus its `resources/` and `cores/` subdirectories —
-//!    this is where the bundler puts a shipped core, so it must win
-//! 1. next to the executable (`mihomo.exe` / `mihomo`)
-//! 2. `resources/` and `cores/` next to the executable (Tauri bundle layout)
-//! 3. `resources/` of the parent directory (dev layout: `target/<profile>/` ->
+//!    this is where the bundler puts the shipped core, i.e. the bundled default
+//! 2. next to the executable (`mihomo.exe` / `mihomo`)
+//! 3. `resources/` and `cores/` next to the executable (Tauri bundle layout)
+//! 4. `resources/` of the parent directory (dev layout: `target/<profile>/` ->
 //!    `src-tauri/resources/`)
-//! 4. Linux distribution layouts (`/usr/lib/<App>/resources`)
-//! 5. the application data directory and its `cores/` subdirectory
+//! 5. Linux distribution layouts (`/usr/lib/<App>/resources`)
 //! 6. `PATH`
 //!
 //! On Android/iOS the core is embedded and driven by the platform `VpnService`,
@@ -596,7 +599,17 @@ pub fn core_candidates() -> Vec<PathBuf> {
     let names = core_binary_names();
     let mut out: Vec<PathBuf> = Vec::new();
 
-    // 0. The registered Tauri resource directory: the bundler drops a shipped
+    // 0. The data directory first: `AppState::download_mihomo_core` writes a
+    //    user-upgraded core there, and the whole point of an in-app upgrade is
+    //    that it supersedes the binary shipped in the installer. The bundled
+    //    locations below only win while no upgraded copy exists.
+    let data_dir = ConfigManager::new().data_dir().to_path_buf();
+    for name in names {
+        out.push(data_dir.join(name));
+        out.push(data_dir.join("cores").join(name));
+    }
+
+    // 1. The registered Tauri resource directory: the bundler drops a shipped
     //    core either flat or under `resources/`, so probe all three shapes.
     if let Some(res) = resource_dir() {
         for name in names {
@@ -634,13 +647,6 @@ pub fn core_candidates() -> Vec<PathBuf> {
                 out.push(PathBuf::from(root).join(name));
             }
         }
-    }
-
-    // Portable installs / downloaded cores live next to the data files.
-    let data_dir = ConfigManager::new().data_dir().to_path_buf();
-    for name in names {
-        out.push(data_dir.join(name));
-        out.push(data_dir.join("cores").join(name));
     }
 
     // Finally the PATH.
@@ -845,6 +851,37 @@ mod tests {
     #[test]
     fn candidates_are_absolute_paths() {
         assert!(core_candidates().iter().all(|path| path.is_absolute()));
+    }
+
+    #[test]
+    fn candidates_prefer_the_data_directory_over_bundled_copies() {
+        let candidates = core_candidates();
+        let data_dir = ConfigManager::new().data_dir().to_path_buf();
+
+        assert!(
+            candidates[0].starts_with(&data_dir),
+            "the upgrade slot must be probed first, got {}",
+            candidates[0].display()
+        );
+        assert!(
+            candidates[1].starts_with(&data_dir.join("cores")),
+            "the second slot must be <data_dir>/cores, got {}",
+            candidates[1].display()
+        );
+
+        // When a resource dir is registered, its copy may only appear after both
+        // data-dir slots — that ordering is the whole point of the fix.
+        if let Some(res) = resource_dir() {
+            if let Some(index) = candidates
+                .iter()
+                .position(|path| path.starts_with(&res) && !path.starts_with(&data_dir))
+            {
+                assert!(
+                    index >= 2,
+                    "bundled core at {index} outranks the upgrade slot: {candidates:?}"
+                );
+            }
+        }
     }
 
     #[test]

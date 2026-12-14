@@ -8,7 +8,9 @@
 //! | [`check_ip_info`]              | all      | IP + geo lookup, direct or through the mixed port |
 //! | [`check_connectivity`]         | all      | 8-target reachability matrix through the proxy  |
 //! | [`check_core_latest_release`]  | all      | newest Mihomo tag + platform asset              |
-//! | [`download_mihomo_core`]       | desktop  | download + extract the core into the data dir    |
+//! | [`download_core_bytes`]        | all      | release lookup + archive bytes (proxy aware)    |
+//! | [`install_core_bytes`]         | desktop  | unpack an archive into the data dir             |
+//! | [`download_mihomo_core`]       | desktop  | the two steps above in one call                 |
 //! | [`open_data_dir`]              | desktop  | reveal the data folder                          |
 //! | [`run_uwp_loopback_exempt`]    | windows  | list UWP loopback exemptions                    |
 //! | [`webdav_put`] / [`webdav_get`]| all      | WebDAV backup upload / download                  |
@@ -65,6 +67,18 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 /// WebDAV transfer budget.
 const WEBDAV_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many times a core-binary replacement is retried.
+///
+/// Windows keeps an exclusive handle on a just-terminated `mihomo.exe` for a few
+/// milliseconds, so the first `rename`/`write` right after `stop()` can still fail
+/// with "另一个程序正在使用此文件". A short bounded retry wins that race without
+/// delaying the successful path at all.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const CORE_REPLACE_ATTEMPTS: u32 = 8;
+/// Delay between those replacement attempts.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const CORE_REPLACE_DELAY: Duration = Duration::from_millis(150);
 
 /// The connectivity matrix, in display order.
 const CONNECTIVITY_TARGETS: [(&str, &str); 8] = [
@@ -226,14 +240,56 @@ fn plain_client(timeout: Duration) -> Result<reqwest::Client, String> {
 
 /// Client that routes every request through the local mixed inbound port.
 fn proxied_client(mixed_port: u16, timeout: Duration) -> Result<reqwest::Client, String> {
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
-        .map_err(|err| format!("构建本地代理失败(127.0.0.1:{mixed_port}): {err}"))?;
+    proxy_endpoint_client(&format!("http://127.0.0.1:{mixed_port}"), timeout)
+}
+
+/// A proxy value copied out of the OS settings may be a bare `host:port`
+/// (`127.0.0.1:7890`) or a per-protocol list survivor; `reqwest::Proxy::all`
+/// needs an absolute URL, so a scheme is added when the platform omits one.
+fn ensure_proxy_scheme(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in [
+        "http://",
+        "https://",
+        "socks5h://",
+        "socks5://",
+        "socks4://",
+        "socks://",
+    ] {
+        if lower.starts_with(scheme) {
+            return trimmed.to_string();
+        }
+    }
+    format!("http://{trimmed}")
+}
+
+/// Client pinned to one explicit proxy endpoint (loopback or system proxy).
+///
+/// `no_proxy()` is deliberately **not** called here: it would clear the proxy
+/// that was just attached. Environment proxies are only ever consulted when the
+/// caller passes `None` and this function is out of the picture.
+fn proxy_endpoint_client(proxy_url: &str, timeout: Duration) -> Result<reqwest::Client, String> {
+    let endpoint = ensure_proxy_scheme(proxy_url);
+    let proxy = reqwest::Proxy::all(&endpoint)
+        .map_err(|err| format!("构建代理失败({endpoint}): {err}"))?;
 
     reqwest::Client::builder()
         .proxy(proxy)
         .timeout(timeout)
         .build()
-        .map_err(|err| format!("构建代理 HTTP 客户端失败: {err}"))
+        .map_err(|err| format!("构建代理 HTTP 客户端失败({endpoint}): {err}"))
+}
+
+/// `Some(client)` for the preferred proxy, `None` when the caller asked for direct.
+fn preferred_client(
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> Option<Result<reqwest::Client, String>> {
+    proxy_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| proxy_endpoint_client(value, timeout))
 }
 
 fn elapsed_ms(since: Instant) -> u32 {
@@ -570,8 +626,42 @@ fn select_asset(assets: &[Value], keyword: &str, extension: &str) -> Option<(Str
     fallback
 }
 
+/// Fetch + validate the release document with one client.
+///
+/// Errors carry no URL prefix: callers already know which route failed and add
+/// the context themselves when they compose the final message.
+async fn fetch_release_payload(client: &reqwest::Client) -> Result<Value, String> {
+    let response = client
+        .get(MIHOMO_RELEASES_API)
+        .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|err| format!("请求失败: {err}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status} {}", body.trim()).trim_end().to_string());
+    }
+
+    response
+        .json::<Value>()
+        .await
+        .map_err(|err| format!("解析响应失败: {err}"))
+}
+
 /// Query the newest Mihomo release and resolve the asset for this platform.
-pub async fn check_core_latest_release(current_version: &str) -> Result<CoreReleaseInfo, String> {
+///
+/// `proxy_url` is the route the caller would like to use (the running core's
+/// mixed port, or the system proxy). A censored network can reach GitHub only
+/// through such a proxy, while a proxy left over from a crashed session can be
+/// dead — so **direct is always attempted afterwards** and the first success
+/// wins. Both failures are reported together when neither works.
+pub async fn check_core_latest_release(
+    current_version: &str,
+    proxy_url: Option<&str>,
+) -> Result<CoreReleaseInfo, String> {
     let (keyword, extension) = platform_asset_matcher().ok_or_else(|| {
         format!(
             "当前平台({}/{})暂不支持自动更新内核，请手动替换内核文件",
@@ -580,27 +670,40 @@ pub async fn check_core_latest_release(current_version: &str) -> Result<CoreRele
         )
     })?;
 
-    let client = plain_client(RELEASE_TIMEOUT)?;
-    let response = client
-        .get(MIHOMO_RELEASES_API)
-        .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|err| format!("查询 Mihomo 最新版本失败: {err}"))?;
+    let mut reasons: Vec<String> = Vec::new();
+    let mut payload: Option<Value> = None;
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!("查询 Mihomo 最新版本失败: HTTP {status} {body}")
-            .trim_end()
-            .to_string());
+    if let Some(client) = preferred_client(proxy_url, RELEASE_TIMEOUT) {
+        let endpoint = ensure_proxy_scheme(proxy_url.unwrap_or_default());
+        match client {
+            Ok(client) => match fetch_release_payload(&client).await {
+                Ok(value) => {
+                    log::info!("通过代理 {endpoint} 查询 Mihomo 最新版本成功");
+                    payload = Some(value);
+                }
+                Err(err) => {
+                    log::warn!("通过代理 {endpoint} 查询 Mihomo 最新版本失败，改用直连: {err}");
+                    reasons.push(format!("经代理 {endpoint}: {err}"));
+                }
+            },
+            Err(err) => {
+                log::warn!("代理 {endpoint} 不可用，改用直连: {err}");
+                reasons.push(format!("代理不可用({endpoint}): {err}"));
+            }
+        }
     }
 
-    let payload = response
-        .json::<Value>()
-        .await
-        .map_err(|err| format!("解析 Mihomo 版本信息失败: {err}"))?;
+    if payload.is_none() {
+        let client = plain_client(RELEASE_TIMEOUT)?;
+        match fetch_release_payload(&client).await {
+            Ok(value) => payload = Some(value),
+            Err(err) => reasons.push(format!("直连: {err}")),
+        }
+    }
+
+    let payload = payload.ok_or_else(|| {
+        format!("查询 Mihomo 最新版本失败: {}", reasons.join("；")).trim_end().to_string()
+    })?;
 
     let tag = text_of(&payload, "tag_name");
     let published_at = text_of(&payload, "published_at");
@@ -630,17 +733,123 @@ pub async fn check_core_latest_release(current_version: &str) -> Result<CoreRele
     })
 }
 
-/// Download the newest Mihomo binary and place it at `<data_dir>/mihomo[.exe]`.
+/// A downloaded core archive, still packed.
 ///
-/// * Windows — the release ships a `.zip`; extraction uses PowerShell's
-///   `Expand-Archive`, so no extra crate is needed.
-/// * Linux — the release ships a `.gz`; `gzip -d` + mode `0o755`.
-/// * Android/iOS — the core is embedded and driven by `VpnService`, so this is an
-///   informative error rather than a silent no-op.
-pub async fn download_mihomo_core(data_dir: &Path) -> Result<PathBuf, String> {
+/// Splitting "fetch" from "install" is what makes a live upgrade safe: the slow,
+/// network-bound half runs while the user's proxy is still up, and the child is
+/// only stopped for the few milliseconds needed to overwrite its binary.
+#[derive(Debug, Clone)]
+pub struct CoreArchive {
+    /// Release asset file name, e.g. `mihomo-windows-amd64-v1.19.1.zip`.
+    pub asset_name: String,
+    /// Absolute URL the bytes came from (logged, not persisted).
+    pub download_url: String,
+    /// Raw archive payload.
+    pub bytes: Vec<u8>,
+}
+
+/// Read one download URL into memory through a single client.
+async fn fetch_archive_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(url)
+        .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
+        .send()
+        .await
+        .map_err(|err| format!("请求失败: {err}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|err| format!("读取内核数据失败: {err}"))?;
+    if bytes.is_empty() {
+        return Err("下载到的内核文件为空".to_string());
+    }
+
+    Ok(bytes.to_vec())
+}
+
+/// Resolve the newest release and download its archive into memory.
+///
+/// Proxy first, direct second — see [`check_core_latest_release`]. No file in the
+/// data directory is touched, so this is safe to call while the core is running.
+pub async fn download_core_bytes(proxy_url: Option<&str>) -> Result<CoreArchive, String> {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
-        let _ = data_dir;
+        let _ = proxy_url;
+        return Err(
+            "移动端内核由系统 VpnService 内置托管，不支持自动下载替换，请通过应用安装包更新"
+                .to_string(),
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let release = check_core_latest_release("", proxy_url).await?;
+        let mut reasons: Vec<String> = Vec::new();
+
+        if let Some(client) = preferred_client(proxy_url, DOWNLOAD_TIMEOUT) {
+            let endpoint = ensure_proxy_scheme(proxy_url.unwrap_or_default());
+            match client {
+                Ok(client) => match fetch_archive_bytes(&client, &release.download_url).await {
+                    Ok(bytes) => {
+                        log::info!("通过代理 {endpoint} 下载内核成功 ({} 字节)", bytes.len());
+                        return Ok(CoreArchive {
+                            asset_name: release.asset_name,
+                            download_url: release.download_url,
+                            bytes,
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!("通过代理 {endpoint} 下载内核失败，改用直连: {err}");
+                        reasons.push(format!("经代理 {endpoint}: {err}"));
+                    }
+                },
+                Err(err) => {
+                    log::warn!("代理 {endpoint} 不可用，改用直连下载: {err}");
+                    reasons.push(format!("代理不可用({endpoint}): {err}"));
+                }
+            }
+        }
+
+        let client = plain_client(DOWNLOAD_TIMEOUT)?;
+        let bytes = fetch_archive_bytes(&client, &release.download_url)
+            .await
+            .map_err(|err| {
+                let combined = if reasons.is_empty() {
+                    format!("下载内核失败: {err}")
+                } else {
+                    format!("下载内核失败: {err}（{}）", reasons.join("；"))
+                };
+                combined.trim_end().to_string()
+            })?;
+
+        Ok(CoreArchive {
+            asset_name: release.asset_name,
+            download_url: release.download_url,
+            bytes,
+        })
+    }
+}
+
+/// Unpack an already-downloaded archive into `<data_dir>/mihomo[.exe]`.
+///
+/// The running child must be stopped beforehand: on Windows an active
+/// `mihomo.exe` holds an exclusive handle and the replacement cannot be written.
+/// [`replace_binary`] additionally retries, because the handle is not always
+/// released the instant `stop()` returns.
+pub fn install_core_bytes(
+    data_dir: &Path,
+    asset_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (data_dir, asset_name, bytes);
         return Err(
             "移动端内核由系统 VpnService 内置托管，不支持自动下载替换，请通过应用安装包更新"
                 .to_string(),
@@ -652,31 +861,58 @@ pub async fn download_mihomo_core(data_dir: &Path) -> Result<PathBuf, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|err| format!("创建数据目录失败({}): {err}", data_dir.display()))?;
 
-        let release = check_core_latest_release("").await?;
-
-        let client = plain_client(DOWNLOAD_TIMEOUT)?;
-        let response = client
-            .get(&release.download_url)
-            .header(reqwest::header::USER_AGENT, GITHUB_USER_AGENT)
-            .send()
-            .await
-            .map_err(|err| format!("下载内核失败: {err}"))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("下载内核失败: HTTP {status}"));
-        }
-
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| format!("读取内核数据失败: {err}"))?;
-        if bytes.is_empty() {
-            return Err("下载到的内核文件为空".to_string());
-        }
-
-        extract_core(data_dir, &release.asset_name, &bytes)
+        extract_core(data_dir, asset_name, bytes)
     }
+}
+
+/// Download the newest Mihomo binary and place it at `<data_dir>/mihomo[.exe]`.
+///
+/// * Windows — the release ships a `.zip`; extraction uses PowerShell's
+///   `Expand-Archive`, so no extra crate is needed.
+/// * Linux — the release ships a `.gz`; `gzip -d` + mode `0o755`.
+/// * Android/iOS — the core is embedded and driven by `VpnService`, so this is an
+///   informative error rather than a silent no-op.
+///
+/// Convenience wrapper around [`download_core_bytes`] + [`install_core_bytes`].
+/// Callers that must keep the core running during the download (see
+/// `AppState::download_mihomo_core`) use those two directly.
+pub async fn download_mihomo_core(
+    data_dir: &Path,
+    proxy_url: Option<&str>,
+) -> Result<PathBuf, String> {
+    let archive = download_core_bytes(proxy_url).await?;
+    install_core_bytes(data_dir, &archive.asset_name, &archive.bytes)
+}
+
+/// Move the freshly extracted binary into place, tolerating a short file lock.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn replace_binary(source: &Path, target: &Path) -> Result<(), String> {
+    let mut last = format!("未能写入 {}", target.display());
+
+    for attempt in 0..CORE_REPLACE_ATTEMPTS {
+        // `remove_file` may legitimately fail with NotFound on a first install.
+        let _ = std::fs::remove_file(target);
+
+        match std::fs::rename(source, target) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last = format!("{}: {err}", target.display());
+            }
+        }
+
+        // A copy works over an existing file and keeps `source` for a retry.
+        if let Ok(bytes) = std::fs::read(source) {
+            if std::fs::write(target, &bytes).is_ok() {
+                return Ok(());
+            }
+        }
+
+        if attempt + 1 < CORE_REPLACE_ATTEMPTS {
+            std::thread::sleep(CORE_REPLACE_DELAY);
+        }
+    }
+
+    Err(format!("写入内核失败({last})"))
 }
 
 /// Unpack the downloaded archive next to the app data and return the binary path.
@@ -713,8 +949,19 @@ fn extract_zip(data_dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         powershell_quote(&extract_dir)
     );
 
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let mut command = std::process::Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+
+    // No console flash: the Tauri process is a GUI subsystem binary, so a child
+    // console app would otherwise pop a black window for the whole unzip.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = command
         .output()
         .map_err(|err| format!("调用 PowerShell 解压失败: {err}"))?;
 
@@ -742,8 +989,7 @@ fn extract_zip(data_dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 
     let found = found.ok_or_else(|| "解压后未找到 mihomo.exe".to_string())?;
     let target = data_dir.join("mihomo.exe");
-    std::fs::copy(&found, &target)
-        .map_err(|err| format!("写入内核失败({}): {err}", target.display()))?;
+    replace_binary(&found, &target)?;
 
     let _ = std::fs::remove_dir_all(&extract_dir);
     let _ = std::fs::remove_file(&archive);
@@ -781,12 +1027,7 @@ fn extract_gz(data_dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     }
 
     let target = data_dir.join("mihomo");
-    if target.exists() {
-        let _ = std::fs::remove_file(&target);
-    }
-    std::fs::rename(&extracted, &target)
-        .or_else(|_| std::fs::copy(&extracted, &target).map(|_| ()))
-        .map_err(|err| format!("写入内核失败({}): {err}", target.display()))?;
+    replace_binary(&extracted, &target)?;
 
     {
         use std::os::unix::fs::PermissionsExt;
@@ -858,8 +1099,19 @@ pub fn open_data_dir(data_dir: &Path) -> Result<bool, String> {
 pub fn run_uwp_loopback_exempt() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        let output = std::process::Command::new("CheckNetIsolation.exe")
-            .args(["LoopbackExempt", "-s"])
+        let mut command = std::process::Command::new("CheckNetIsolation.exe");
+        command.args(["LoopbackExempt", "-s"]);
+
+        // `CheckNetIsolation.exe` is a console app: without CREATE_NO_WINDOW a
+        // black console flashes on every tools-page refresh.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let output = command
             .output()
             .map_err(|err| format!("调用 CheckNetIsolation 失败: {err}"))?;
 
@@ -1007,6 +1259,31 @@ mod tests {
         );
         assert_eq!(normalize_version("  "), "");
         assert_eq!(normalize_version("unreleased"), "unreleased");
+    }
+
+    #[test]
+    fn proxy_endpoints_get_a_scheme_when_the_platform_omits_one() {
+        assert_eq!(ensure_proxy_scheme("127.0.0.1:7890"), "http://127.0.0.1:7890");
+        assert_eq!(
+            ensure_proxy_scheme("  \"127.0.0.1:7890\"  "),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            ensure_proxy_scheme("http://127.0.0.1:7891"),
+            "http://127.0.0.1:7891"
+        );
+        assert_eq!(
+            ensure_proxy_scheme("SOCKS5://127.0.0.1:1080"),
+            "SOCKS5://127.0.0.1:1080"
+        );
+    }
+
+    #[test]
+    fn preferred_client_is_none_only_without_a_usable_proxy() {
+        let timeout = Duration::from_secs(1);
+        assert!(preferred_client(None, timeout).is_none());
+        assert!(preferred_client(Some("   "), timeout).is_none());
+        assert!(preferred_client(Some("127.0.0.1:7890"), timeout).is_some());
     }
 
     #[test]

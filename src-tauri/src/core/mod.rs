@@ -2739,9 +2739,29 @@ impl AppState {
         tools::check_connectivity(mixed_port).await
     }
 
+    /// The proxy the core updater should try first.
+    ///
+    /// Preference order:
+    /// 1. our own running core (`http://127.0.0.1:<mixed_port>`) — the only route
+    ///    guaranteed to reach GitHub from a censored network, and free because the
+    ///    download happens before the child is stopped;
+    /// 2. the OS system proxy (WinINet on Windows, env vars elsewhere);
+    /// 3. `None` → direct.
+    ///
+    /// `tools::*` always retries direct when the preferred route fails, so a stale
+    /// proxy can never make "更新内核" fail outright.
+    fn core_update_proxy(&self) -> Option<String> {
+        if self.mihomo.is_running() {
+            let mixed_port = self.settings_snapshot().mixed_port;
+            return Some(format!("http://127.0.0.1:{mixed_port}"));
+        }
+        sysproxy::read_system_proxy().and_then(|raw| normalize_proxy_url(&raw))
+    }
+
     pub async fn check_core_latest_release(&self) -> Result<CoreReleaseInfo, String> {
         let current = self.mihomo.status(&self.controller_url()).version;
-        tools::check_core_latest_release(&current).await
+        let proxy_url = self.core_update_proxy();
+        tools::check_core_latest_release(&current, proxy_url.as_deref()).await
     }
 
     /// Download + install the newest core into the data directory.
@@ -2749,12 +2769,59 @@ impl AppState {
     /// Returns the refreshed [`CoreStatus`] so the UI can immediately show the new
     /// binary path; the cached path is dropped first, otherwise discovery would
     /// keep reporting the previous (possibly missing) location.
+    ///
+    /// Ordering is deliberate:
+    ///
+    /// 1. resolve the proxy endpoint and **download the whole archive while the
+    ///    core is still running** — the slow, network-bound half must not cost the
+    ///    user their connectivity;
+    /// 2. only then stop the child, because Windows holds an exclusive handle on a
+    ///    running `mihomo.exe` and the replacement cannot be written until it is
+    ///    gone (this also avoids swapping a live binary on every other platform);
+    /// 3. unpack over `<data_dir>/mihomo[.exe]`, invalidate the cached path;
+    /// 4. if the core was running, start it again — including when step 3 failed,
+    ///    so a failed upgrade never leaves the user offline.
     pub async fn download_mihomo_core(&self) -> Result<CoreStatus, String> {
         let data_dir = self.config.data_dir().to_path_buf();
-        let path = tools::download_mihomo_core(&data_dir).await?;
+        let was_running = self.mihomo.is_running();
 
+        // 1) Fetch first: the core keeps serving traffic during the download.
+        let proxy_url = self.core_update_proxy();
+        let archive = tools::download_core_bytes(proxy_url.as_deref()).await?;
+
+        // 2) Now the binary may be released: a running core locks its own file.
+        if was_running {
+            if let Err(err) = self.mihomo.stop() {
+                log::warn!("更新内核前停止内核失败: {err}");
+            }
+        }
+
+        // 3) Replace the binary. The cached path is dropped either way: the old
+        //    file may already be gone, and re-discovery is cheap.
+        let installed = tools::install_core_bytes(&data_dir, &archive.asset_name, &archive.bytes);
         self.mihomo.invalidate_core_path();
+
+        let path = match installed {
+            Ok(path) => path,
+            Err(err) => {
+                // Bring the proxy back before reporting: an upgrade failure must
+                // not also mean "no internet".
+                if was_running {
+                    if let Err(restart_err) = self.start_core().await {
+                        log::warn!("内核更新失败后恢复内核失败: {restart_err}");
+                    }
+                }
+                return Err(err);
+            }
+        };
         log::info!("内核已更新到 {}", path.display());
+
+        // 4) Restore the previous running state.
+        if was_running {
+            if let Err(err) = self.start_core().await {
+                log::warn!("内核更新后自动重启失败: {err}");
+            }
+        }
 
         Ok(self.mihomo.status(&self.controller_url()))
     }

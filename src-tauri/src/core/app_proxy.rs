@@ -108,10 +108,11 @@ pub fn loopback_guard_rules() -> Vec<String> {
 /// Helper binaries a main process spawns that must share its route.
 ///
 /// Antigravity ships its language servers as standalone executables
-/// (`language_server_windows_x64.exe`, …) started from the app's own folder, and
-/// Steam delegates every network request to `steamwebhelper.exe`. Matching only
-/// the launcher leaves the helpers unrouted, so the UI is proxied while the
-/// process that actually fetches the content is not.
+/// (`language_server_windows_x64.exe`, `language_server.exe`, …) started from the
+/// app's own folder, and Steam delegates every network request to
+/// `steamwebhelper.exe`. Matching only the launcher leaves the helpers unrouted,
+/// so the UI is proxied while the process that actually fetches the content is
+/// not.
 ///
 /// The lookup is keyed by the **lower-cased** process name and returns the
 /// canonical casing Mihomo should match against.
@@ -120,6 +121,10 @@ pub fn companion_processes(process_lower: &str) -> &'static [&'static str] {
         "antigravity.exe" => &[
             "language_server_windows_x64.exe",
             "language_server_windows_arm64.exe",
+            // Some Antigravity builds (and every re-spawned server) ship the
+            // helper under the un-suffixed name, so the arch-tagged entries alone
+            // leave those installs with an unrouted model/telemetry channel.
+            "language_server.exe",
         ],
         "antigravity" => &["language_server_linux_x64", "language_server_linux_arm64"],
         "steam.exe" => &["steamwebhelper.exe"],
@@ -396,6 +401,8 @@ pub fn compute_user_rules(rules: &[UserRule]) -> Vec<String> {
 ///
 /// Always enforced:
 ///  * `mixed-port`, `allow-lan`, `ipv6`, `mode`, `log-level`
+///  * `port` / `socks-port` are **deleted**: they would bind two extra listeners
+///    and, on the usual `port: 7890` subscription, collide with `mixed-port`
 ///  * `external-controller: 127.0.0.1:<controller_port>` + `secret`
 ///  * `find-process-mode: always`
 ///
@@ -467,6 +474,15 @@ pub fn merge_runtime_config_full(
         "mixed-port",
         Value::from(u64::from(settings.mixed_port)),
     );
+    // A subscription that ships `port:` / `socks-port:` keeps those listeners
+    // bound *alongside* the mixed listener. When the profile and the app agree on
+    // the number — the very common `port: 7890` against the default
+    // `mixed-port: 7890` — the core dies on startup with "address already in
+    // use"; when they differ the user silently gets two extra listeners on ports
+    // the UI never shows. `mixed-port` is the single source of truth here, so
+    // both per-protocol keys are dropped from the merged document.
+    remove_key(&mut doc, "port");
+    remove_key(&mut doc, "socks-port");
     set_key(&mut doc, "allow-lan", Value::from(settings.allow_lan));
     set_key(&mut doc, "ipv6", Value::from(settings.ipv6));
     set_key(
@@ -1790,12 +1806,16 @@ rules:
             "the Windows arm64 language server must follow the launcher"
         );
         assert_eq!(
-            lines[6],
+            lines[6], "PROCESS-NAME,language_server.exe,PROXY",
+            "the un-suffixed helper must follow the launcher too"
+        );
+        assert_eq!(
+            lines[7],
             "PROCESS-PATH-REGEX,(?i)^C:\\\\Users\\\\fzh\\\\AppData\\\\Local\\\\Programs\\\\\
              Antigravity[\\\\/].*,PROXY",
             "the whole install folder must be covered, backslashes escaped"
         );
-        assert_eq!(lines.len(), 7, "nothing else may be injected: {lines:?}");
+        assert_eq!(lines.len(), 8, "nothing else may be injected: {lines:?}");
     }
 
     #[test]
@@ -1839,7 +1859,8 @@ rules:
             companion_processes("antigravity.exe"),
             &[
                 "language_server_windows_x64.exe",
-                "language_server_windows_arm64.exe"
+                "language_server_windows_arm64.exe",
+                "language_server.exe"
             ]
         );
         assert_eq!(
@@ -1848,6 +1869,27 @@ rules:
         );
         assert_eq!(companion_processes("steam.exe"), &["steamwebhelper.exe"]);
         assert!(companion_processes("chrome.exe").is_empty());
+    }
+
+    /// The un-suffixed helper is what a live Antigravity install actually spawns;
+    /// without a rule line it keeps reaching the network directly.
+    #[test]
+    fn antigravity_rules_cover_the_unsuffixed_language_server() {
+        let lines = compute_injected_rules(&antigravity_config());
+        let helper = "PROCESS-NAME,language_server.exe,PROXY";
+
+        assert!(
+            lines.iter().any(|line| line == helper),
+            "language_server.exe must be routed like its arch-tagged siblings: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.as_str() == helper)
+                .count()
+                == 1,
+            "the helper rule must not stack: {lines:?}"
+        );
     }
 
     #[test]
@@ -1935,6 +1977,71 @@ rules:
     }
 
     /* ---------------------- merge: enforced keys --------------------- */
+
+    /// A subscription that also declares `port` / `socks-port` must come out of the
+    /// merge with `mixed-port` **only**.
+    ///
+    /// Live failure this pins down: the profile carried `port: 7890`, the app
+    /// enforced `mixed-port: 7890`, and Mihomo refused to start because the same
+    /// address was claimed twice. Two listeners the UI never displays is the mild
+    /// version of the same bug.
+    #[test]
+    fn merge_drops_port_and_socks_port_in_favour_of_mixed_port() {
+        let profile = r#"
+port: 7890
+socks-port: 7891
+allow-lan: false
+proxies:
+  - { name: "HK 01", type: ss, server: hk01.example.net, port: 8443, cipher: aes-256-gcm, password: "PLACEHOLDER" }
+proxy-groups:
+  - { name: PROXY, type: select, proxies: ["HK 01"] }
+rules:
+  - MATCH,PROXY
+"#;
+
+        let merged = merge_runtime_config(
+            profile,
+            &AppSettings::default(),
+            &config(AppProxyMode::Override, false),
+        )
+        .expect("merge must succeed");
+
+        let doc = parse(&merged);
+        assert_eq!(
+            num_at(&doc, "mixed-port"),
+            Some(7890),
+            "mixed-port remains the single inbound listener"
+        );
+        assert!(
+            find(&doc, "port").is_none(),
+            "`port:` must be evicted, it collides with mixed-port: {merged}"
+        );
+        assert!(
+            find(&doc, "socks-port").is_none(),
+            "`socks-port:` must be evicted: {merged}"
+        );
+
+        // The wire format must not carry them either — a stray top-level `port:`
+        // line would parse back into the very collision this test is about. Only
+        // un-indented lines count: `proxies[].port` is a *node* port and must stay.
+        let rendered = serde_yaml::to_string(&Value::Mapping(doc.clone())).expect("re-render");
+        for key in ["port:", "socks-port:"] {
+            assert!(
+                !rendered
+                    .lines()
+                    .any(|line| !line.starts_with([' ', '\t']) && line.starts_with(key)),
+                "top-level `{key}` survived into the emitted YAML: {rendered}"
+            );
+        }
+
+        // Enforcement is idempotent: merging the already-merged document keeps the
+        // key gone instead of resurrecting it from a stale layer.
+        let again =
+            merge_runtime_config(&merged, &AppSettings::default(), &AppProxyConfig::default())
+                .expect("second merge");
+        assert!(find(&parse(&again), "port").is_none());
+        assert_eq!(num_at(&parse(&again), "mixed-port"), Some(7890));
+    }
 
     #[test]
     fn merge_enforces_core_settings() {

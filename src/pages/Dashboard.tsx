@@ -30,6 +30,7 @@ import { useT } from '../i18n';
 import { Segmented, Switch, StatusDot, formatUptime } from '../components/Layout';
 import { TrafficChart } from '../components/TrafficChart';
 import { isMockMode } from '../services/tauriApi';
+import ElevationBanner from '../components/ElevationBanner';
 import {
   MAX_TRAFFIC_SAMPLES,
   selectActiveRuleCount,
@@ -369,6 +370,9 @@ export default function Dashboard() {
           </div>
         </div>
       </section>
+
+      {/* ========================================= elevation (TUN needs admin) */}
+      <ElevationBanner />
 
       {/* =========================================== telemetry + quick actions */}
       <section className="grid grid-cols-2 gap-2 md:grid-cols-4">

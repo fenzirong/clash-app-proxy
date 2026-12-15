@@ -104,6 +104,15 @@ const ZH = {
   'setting.systemProxyDesc': '为系统与浏览器写入 HTTP / SOCKS 代理',
   'setting.tun': 'TUN 模式',
   'setting.tunDesc': '接管全部 TCP / UDP 流量（需管理员权限）',
+
+  /* ------------------------------------------------------------ elevation */
+  'elevate.title': 'TUN 需要管理员权限',
+  'elevate.desc':
+    'TUN 模式要创建虚拟网卡并改写系统路由表，当前进程没有管理员权限，内核启动后会立刻退出。',
+  'elevate.action': '以管理员身份重启',
+  'elevate.busy': '正在请求提权…',
+  'elevate.relaunched': '已启动管理员实例，请关闭当前窗口',
+  'elevate.declined': '提权已取消',
   'setting.tunStackLabel': 'TUN 栈',
   'setting.allowLan': '允许局域网',
   'setting.ipv6': 'IPv6',
@@ -558,6 +567,14 @@ const EN: Record<I18nKey, string> = {
   'setting.systemProxyDesc': 'Write HTTP / SOCKS proxy settings system-wide',
   'setting.tun': 'TUN mode',
   'setting.tunDesc': 'Capture all TCP / UDP traffic (requires admin)',
+
+  'elevate.title': 'TUN needs Administrator rights',
+  'elevate.desc':
+    'TUN mode creates a virtual adapter and rewrites the system routing table. This process is not elevated, so the core will exit as soon as the tunnel starts.',
+  'elevate.action': 'Restart as administrator',
+  'elevate.busy': 'Requesting elevation…',
+  'elevate.relaunched': 'Elevated instance started — close this window',
+  'elevate.declined': 'Elevation cancelled',
   'setting.tunStackLabel': 'TUN stack',
   'setting.allowLan': 'Allow LAN',
   'setting.ipv6': 'IPv6',

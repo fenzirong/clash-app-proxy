@@ -197,6 +197,8 @@ pub fn run() {
             commands::tools_cmds::download_mihomo_core,
             commands::tools_cmds::open_data_dir,
             commands::tools_cmds::run_uwp_loopback_exempt,
+            commands::tools_cmds::is_elevated,
+            commands::tools_cmds::relaunch_as_admin,
             commands::tools_cmds::export_backup_json,
             commands::tools_cmds::import_backup_json,
             commands::tools_cmds::get_webdav_config,

@@ -39,6 +39,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 
 import { useT } from '../i18n';
+import ElevationBanner from '../components/ElevationBanner';
 import { tauriApi } from '../services/tauriApi';
 import { emitStateChanged, useAppStore } from '../stores/useAppStore';
 import type {
@@ -908,6 +909,10 @@ export default function Settings() {
                 onChange={(value) => patch({ tunEnabled: value })}
               />
             </Row>
+            {/* Only renders while TUN is on and the process is not elevated: the
+                switch stays usable, the banner explains the consequence and offers
+                the one-click UAC relaunch. */}
+            <ElevationBanner className="mb-2" />
             <Row label={t('setting.tunStackLabel')} hint={t('setting.tunStackDesc')}>
               <Segmented<TunStack>
                 value={draft.tunStack}

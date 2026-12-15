@@ -2835,6 +2835,23 @@ impl AppState {
         tools::run_uwp_loopback_exempt()
     }
 
+    /* ---------------------------- elevation --------------------------- */
+
+    /// Is this process running with the privileges TUN needs? See
+    /// [`tools::is_elevated`] for the per-platform probe.
+    ///
+    /// Deliberately synchronous: the UI reads it while rendering and it is the
+    /// gate in front of "TUN on" on Windows.
+    pub fn is_elevated(&self) -> bool {
+        tools::is_elevated()
+    }
+
+    /// Relaunch through the native Windows UAC prompt
+    /// (`Start-Process -Verb RunAs`). See [`tools::relaunch_as_admin`].
+    pub async fn relaunch_as_admin(&self) -> Result<bool, String> {
+        tools::relaunch_as_admin()
+    }
+
     /* -------------------------- backup & WebDAV ----------------------- */
 
     /// Serialise the whole user state into one JSON document.

@@ -161,6 +161,27 @@ pub async fn run_uwp_loopback_exempt(state: State<'_, AppState>) -> Result<Strin
     state.run_uwp_loopback_exempt().await
 }
 
+/// Is this process elevated enough for TUN on the current OS?
+///
+/// Windows needs an Administrator token to create the adapter, Linux needs root,
+/// and Android always answers `true` because `VpnService` is granted by the OS.
+/// The UI uses this to decide whether "TUN on" can work at all, and to show the
+/// one-click relaunch banner when it cannot.
+#[tauri::command]
+pub fn is_elevated(state: State<'_, AppState>) -> bool {
+    state.is_elevated()
+}
+
+/// Relaunch through the native Windows UAC prompt.
+///
+/// `Ok(true)` means the elevated copy started; the caller must stop the current
+/// core and close this instance, because two copies cannot share the mixed port.
+/// The consent dialog is never bypassed — declining surfaces as an `Err`.
+#[tauri::command]
+pub async fn relaunch_as_admin(state: State<'_, AppState>) -> Result<bool, String> {
+    state.relaunch_as_admin().await
+}
+
 /* ------------------------------------------------------------------------- *
  * Backup (local JSON)
  * ------------------------------------------------------------------------- */

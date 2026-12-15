@@ -333,7 +333,11 @@ export const LOOPBACK_GUARD_RULES: readonly string[] = [
 
 /** Mirrors `companion_processes()` in `core/app_proxy.rs` (keys are lower-case). */
 const COMPANION_PROCESSES: Record<string, readonly string[]> = {
-  'antigravity.exe': ['language_server_windows_x64.exe', 'language_server_windows_arm64.exe'],
+  'antigravity.exe': [
+    'language_server_windows_x64.exe',
+    'language_server_windows_arm64.exe',
+    'language_server.exe',
+  ],
   antigravity: ['language_server_linux_x64', 'language_server_linux_arm64'],
   'steam.exe': ['steamwebhelper.exe'],
 };
@@ -2263,6 +2267,38 @@ export function runUwpLoopbackExempt(): Promise<string> {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Elevation
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Is this process elevated enough for TUN?
+ *
+ * Windows needs an Administrator token to create the adapter, Linux needs root,
+ * and Android always answers `true` (the OS grants `VpnService`). The answer gates
+ * "TUN on" and drives the amber relaunch banner in Dashboard/Settings.
+ *
+ * The mock reports `true` so the browser preview never shows an unbounded banner.
+ */
+export function isElevated(): Promise<boolean> {
+  if (getAndroidBridge()) {
+    // `VpnService` is granted by the OS, so Android is never "not elevated".
+    return Promise.resolve(true);
+  }
+  return bridge('is_elevated', {}, async () => true);
+}
+
+/**
+ * Relaunch through the native Windows UAC prompt (`Start-Process -Verb RunAs`).
+ *
+ * `true` means the elevated copy started: the caller must stop the core and let
+ * this instance exit, because two copies cannot share the mixed port. A declined
+ * consent dialog rejects instead.
+ */
+export function relaunchAsAdmin(): Promise<boolean> {
+  return bridge('relaunch_as_admin', {}, async () => true);
+}
+
+/* ------------------------------------------------------------------------- *
  * Backup & WebDAV
  * ------------------------------------------------------------------------- */
 
@@ -2426,6 +2462,9 @@ export const tauriApi = {
   downloadMihomoCore,
   openDataDir,
   runUwpLoopbackExempt,
+
+  isElevated,
+  relaunchAsAdmin,
 
   exportBackupJson,
   importBackupJson,

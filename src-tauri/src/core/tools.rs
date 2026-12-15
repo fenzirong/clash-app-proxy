@@ -1143,6 +1143,140 @@ pub fn run_uwp_loopback_exempt() -> Result<String, String> {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Elevation (TUN needs an Administrator token on Windows)
+ * ------------------------------------------------------------------------- */
+
+/// Run a console child with `CREATE_NO_WINDOW` and return its **stdout** only when
+/// the command reports success.
+///
+/// Windows-only: `creation_flags` is a `std::os::windows` extension. The flag
+/// matters because the Tauri binary is a GUI-subsystem process, so every console
+/// child (`net`, `whoami`, `powershell`, …) would otherwise flash a black window
+/// — and this probe runs on every Dashboard mount.
+#[cfg(target_os = "windows")]
+fn run_no_window(program: &str, args: &[&str]) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Does the current process hold the privileges TUN needs?
+///
+/// TUN builds a virtual adapter and rewrites the system routing table, which only
+/// an elevated token may do on Windows; Linux needs root (or `CAP_NET_ADMIN`);
+/// Android reaches the same capability through `VpnService`, so it always answers
+/// `true` and the UI never nags there.
+///
+/// Windows probe: `net session` is the cheapest "am I an admin?" shell test — it
+/// needs the same token right and returns immediately. It cannot tell "not
+/// elevated" apart from "server service stopped", so `whoami /groups` confirms
+/// through the token's integrity level. The Administrators *group* SID is useless
+/// here (it stays in a filtered token as deny-only), so only the high/system
+/// mandatory labels count.
+pub fn is_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if run_no_window("net", &["session"]).is_some() {
+            return true;
+        }
+
+        return match run_no_window("whoami", &["/groups"]) {
+            Some(stdout) => ["S-1-16-12288", "S-1-16-16384"]
+                .iter()
+                .any(|sid| stdout.contains(sid)),
+            None => false,
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // `geteuid()` without pulling in `libc`: `/proc/self/status` lists
+        // `Uid: <real> <effective> <saved> <fs>`, and the effective one is the
+        // field capability checks consult.
+        let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+            return false;
+        };
+
+        return status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .map(|rest| {
+                let mut uids = rest.split_whitespace();
+                let real = uids.next();
+                uids.next().or(real) == Some("0")
+            })
+            .unwrap_or(false);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        // Android: `VpnService` needs no root. iOS would ship its own tunnel
+        // extension for the same reason.
+        true
+    }
+}
+
+/// Relaunch this executable with an Administrator token.
+///
+/// `Start-Process -Verb RunAs` is the shell's own "run as administrator" verb, so
+/// the user gets the native UAC consent dialog — no self-signed helper service, no
+/// scheduled task. `Ok(true)` means the elevated copy was launched and the caller
+/// must shut the current instance down, otherwise both copies fight over the same
+/// ports and the second core dies instantly.
+pub fn relaunch_as_admin() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe().map_err(|err| format!("无法定位当前程序路径: {err}"))?;
+        let script = format!(
+            "Start-Process -FilePath '{}' -Verb RunAs",
+            powershell_quote(&exe)
+        );
+
+        let mut command = std::process::Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let output = command
+            .output()
+            .map_err(|err| format!("调用 PowerShell 提权失败: {err}"))?;
+
+        if output.status.success() {
+            log::info!("已请求以管理员身份重启: {}", exe.display());
+            return Ok(true);
+        }
+
+        // A declined consent dialog surfaces as a non-zero exit code, not as a
+        // spawn failure, so the message has to cover both.
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "提权请求已取消".to_string()
+        } else {
+            format!("提权请求已取消或失败: {stderr}")
+        });
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("当前系统不支持自动提权重启，请使用 sudo 或手动以管理员运行".to_string())
+    }
+}
+
+/* ------------------------------------------------------------------------- *
  * WebDAV
  * ------------------------------------------------------------------------- */
 

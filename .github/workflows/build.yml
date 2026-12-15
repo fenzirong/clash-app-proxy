@@ -720,13 +720,18 @@ jobs:
         # shared runner pool even with mirrors configured, so retry the whole
         # assemble instead of burning a release tag on a transient 429.
         run: |
+          # NOTE: `shell: bash` runs this with an implicit `-e`, which would
+          # abort the whole step on the first failed attempt (that is exactly
+          # what v0.3.6 did: one attempt, no retry). Disable it around the call.
           set -uo pipefail
           attempt=1
           max=3
           while [ "$attempt" -le "$max" ]; do
             echo "::group::APK build attempt ${attempt}/${max}"
+            set +e
             pnpm tauri android build --apk --target aarch64
             status=$?
+            set -e
             echo "::endgroup::"
             if [ "$status" -eq 0 ]; then
               echo "APK build succeeded on attempt ${attempt}"

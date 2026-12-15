@@ -1,66 +1,49 @@
 // Gradle init script installed by CI as $GRADLE_USER_HOME/init.d/ci-mirrors.gradle
 //
-// Why this exists
-// ---------------
-// v0.3.5 (run 49497975919, job "Android · APK (aarch64)") died while Gradle was
-// configuring `:buildSrc`, before a single Kotlin source file was compiled:
+// Second line of defence only: the primary fix is
+// android-overlay/patch_gradle_mirrors.py, which rewrites the generated
+// settings/build scripts so mirrors are listed *ahead* of the throttled hosts.
+// This init script covers anything those files do not (included builds, the
+// main build's own settings) by appending the same mirrors at settings
+// evaluation time.
 //
-//   Could not resolve org.jetbrains.kotlin:kotlin-stdlib:2.4.21
-//     > Repository Gradle Central Plugin Repository is disabled due to earlier error
-//       > Could not GET 'https://repo.maven.apache.org/maven2/.../-2.4.21.pom'
-//         > Received status code 429 from server: Too Many Requests
+// Background: GitHub's shared runner IP pool gets HTTP 429 from Maven Central.
+// Gradle treats 4xx as definitive — it does not retry, it disables the
+// repository and fails the build if nothing else carries the artifact. See the
+// Android job of v0.3.5 (run 49497975919) and v0.3.6 (run 49500454189).
 //
-// plugins.gradle.org/m2 is a proxy in front of Maven Central. GitHub's shared
-// runner IP pool is routinely throttled with HTTP 429, and Gradle's response is
-// to *disable* the repository for the rest of the build instead of retrying or
-// falling through — one throttled POM therefore fails the whole APK job.
-//
-// This script does two things, both purely additive so a healthy build is
-// unchanged:
-//   1. appends public mirrors behind the built-in repositories, so a repository
-//      that gets disabled by a 429 still has somewhere to resolve from;
-//   2. never overrides plugin management / dependency resolution modes, so
-//      Tauri's generated settings keep working exactly as before.
-//
-// Transport retry budget (org.gradle.internal.repository.max.retries) is set
-// separately in $GRADLE_USER_HOME/gradle.properties by the workflow.
+// Deliberately minimal: one documented hook (`settingsEvaluated`), every
+// container access wrapped individually, so an API surprise degrades to "no
+// mirrors added" instead of a build failure.
 
 def MIRRORS = [
-    // Chinese mirrors first: they are mirrored from Central and are not subject
-    // to the runner-pool throttling that hit v0.3.5.
-    'https://maven.aliyun.com/repository/public',
+    // AGP is not published to Maven Central at all, so the Google mirror must
+    // be present or `com.android.tools.build:gradle` cannot resolve.
+    'https://maven.aliyun.com/repository/google',
     'https://maven.aliyun.com/repository/gradle-plugin',
-    // Direct Central host, then the canonical alias as a last resort.
+    'https://maven.aliyun.com/repository/public',
+    'https://dl.google.com/dl/android/maven2',
     'https://repo1.maven.org/maven2',
-    'https://repo.maven.apache.org/maven2',
 ]
 
-def addCiMirrors = { repos ->
-    if (repos == null) return
-    MIRRORS.each { String url ->
-        try {
-            String repoName = 'ciMirror-' + url.replaceAll(/[^A-Za-z0-9]+/, '-')
-            boolean present = repos.any { it.name == repoName }
-            if (!present) {
-                repos.maven { repo ->
-                    repo.name = repoName
-                    repo.url = url
+settingsEvaluated { settings ->
+    def addMirrors = { repos ->
+        if (repos == null) return
+        MIRRORS.each { String url ->
+            try {
+                String repoName = 'ciMirror-' + url.replaceAll(/[^A-Za-z0-9]+/, '-')
+                if (!repos.any { it.name == repoName }) {
+                    repos.maven { repo ->
+                        repo.name = repoName
+                        repo.url = url
+                    }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-            // A repository container that rejects late additions must not break
-            // the build; every other container still gets the mirrors.
         }
     }
-}
 
-settingsEvaluated { settings ->
-    try { addCiMirrors(settings.pluginManagement.repositories) } catch (Throwable ignored) { }
-    try { addCiMirrors(settings.buildscript.repositories) } catch (Throwable ignored) { }
-    try { addCiMirrors(settings.dependencyResolutionManagement.repositories) } catch (Throwable ignored) { }
-}
-
-allprojects { project ->
-    try { addCiMirrors(project.buildscript.repositories) } catch (Throwable ignored) { }
-    try { addCiMirrors(project.repositories) } catch (Throwable ignored) { }
+    try { addMirrors(settings.pluginManagement.repositories) } catch (Throwable ignored) { }
+    try { addMirrors(settings.buildscript.repositories) } catch (Throwable ignored) { }
+    try { addMirrors(settings.dependencyResolutionManagement.repositories) } catch (Throwable ignored) { }
 }

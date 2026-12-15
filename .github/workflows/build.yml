@@ -684,8 +684,63 @@ jobs:
             echo "Wrote src-tauri/gen/android/keystore.properties"
           fi
 
+      - name: Harden Gradle dependency resolution
+        shell: bash
+        # v0.3.5 died here, not in our Rust/Kotlin code: Gradle aborted with
+        #   > Could not resolve org.jetbrains.kotlin:kotlin-stdlib:2.4.21
+        #   > Repository Gradle Central Plugin Repository is disabled ...
+        #   > Received status code 429 from server: Too Many Requests
+        # plugins.gradle.org proxies Maven Central, and the shared runner IP pool
+        # gets throttled; Gradle then disables the repository instead of falling
+        # through, so one throttled POM fails the whole APK job. Raise the
+        # transport retry budget and install mirror repositories (see
+        # android-overlay/gradle-ci-init.gradle).
+        run: |
+          set -euo pipefail
+          GH="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$GH/init.d"
+          cp android-overlay/gradle-ci-init.gradle "$GH/init.d/ci-mirrors.gradle"
+          touch "$GH/gradle.properties"
+          cat >> "$GH/gradle.properties" <<'EOF'
+          org.gradle.internal.repository.max.retries=8
+          org.gradle.internal.repository.initial.backoff=3000
+          systemProp.org.gradle.internal.http.connectionTimeout=120000
+          systemProp.org.gradle.internal.http.socketTimeout=120000
+          EOF
+          echo "Installed Gradle init script: $GH/init.d/ci-mirrors.gradle"
+          grep -E 'repository|http\.' "$GH/gradle.properties" || true
+          # buildSrc resolves the kotlin-dsl plugin marker through its own
+          # pluginManagement repositories, which the init script alone cannot
+          # order ahead of gradlePluginPortal(); patch them explicitly.
+          python3 android-overlay/patch_gradle_mirrors.py src-tauri/gen/android
+
       - name: Build APK (aarch64)
-        run: pnpm tauri android build --apk --target aarch64
+        shell: bash
+        # Dependency resolution is network-bound and Central still throttles the
+        # shared runner pool even with mirrors configured, so retry the whole
+        # assemble instead of burning a release tag on a transient 429.
+        run: |
+          set -uo pipefail
+          attempt=1
+          max=3
+          while [ "$attempt" -le "$max" ]; do
+            echo "::group::APK build attempt ${attempt}/${max}"
+            pnpm tauri android build --apk --target aarch64
+            status=$?
+            echo "::endgroup::"
+            if [ "$status" -eq 0 ]; then
+              echo "APK build succeeded on attempt ${attempt}"
+              exit 0
+            fi
+            if [ "$attempt" -eq "$max" ]; then
+              echo "::error::APK build failed after ${max} attempts (last exit ${status})"
+              exit "$status"
+            fi
+            wait_s=$((attempt * 20))
+            echo "::warning::APK build attempt ${attempt} failed (exit ${status}); retrying in ${wait_s}s"
+            sleep "$wait_s"
+            attempt=$((attempt + 1))
+          done
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

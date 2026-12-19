@@ -460,7 +460,7 @@ export default function Logs() {
   /* ---- render ---------------------------------------------------------- */
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex flex-col">
       {/* header */}
       <div className="flex flex-wrap items-start gap-3 px-4 pt-4 sm:px-6 sm:pt-5">
         <div className="mr-auto min-w-0">
@@ -573,7 +573,7 @@ export default function Logs() {
       {/* stream */}
       <div
         ref={listRef}
-        className="scroll-area scroll-area-thin mx-4 mb-4 mt-3 min-h-0 flex-1 overflow-auto rounded-lg border border-border bg-card font-mono text-[11px] leading-relaxed sm:mx-6 sm:mb-5"
+        className="scroll-area scroll-area-thin mx-4 mb-4 mt-3 h-[calc(100vh-230px)] min-h-[320px] overflow-auto rounded-lg border border-border bg-card font-mono text-[11px] leading-relaxed sm:mx-6 sm:mb-5"
       >
         {visible.length === 0 ? (
           <div className="flex h-full min-h-[220px] flex-col items-center justify-center gap-2 font-sans text-center">

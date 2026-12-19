@@ -1403,6 +1403,9 @@ pub struct AppState {
     /// Whether *we* flipped the OS proxy, so shutdown never clears a proxy the
     /// user configured by hand.
     system_proxy_active: AtomicBool,
+    /// Serialises start / stop / restart so rapid clicks or overlapping tray + UI
+    /// calls can never spawn two `mihomo` child processes at the same time.
+    core_op_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -1453,6 +1456,7 @@ impl AppState {
             controller: Mutex::new(controller),
             runtime_yaml: Mutex::new(String::new()),
             system_proxy_active: AtomicBool::new(false),
+            core_op_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1655,6 +1659,11 @@ impl AppState {
     }
 
     pub async fn start_core(&self) -> Result<CoreStatus, String> {
+        let _guard = self.core_op_lock.lock().await;
+        self.start_core_locked().await
+    }
+
+    async fn start_core_locked(&self) -> Result<CoreStatus, String> {
         let settings = self.settings_snapshot();
         let controller_url = format!("http://127.0.0.1:{}", settings.controller_port);
 
@@ -1733,6 +1742,11 @@ impl AppState {
     }
 
     pub async fn stop_core(&self) -> Result<CoreStatus, String> {
+        let _guard = self.core_op_lock.lock().await;
+        self.stop_core_locked().await
+    }
+
+    async fn stop_core_locked(&self) -> Result<CoreStatus, String> {
         self.mihomo.stop()?;
 
         // Same reasoning as `set_system_proxy(false)`: the atomic flag is
@@ -1750,12 +1764,15 @@ impl AppState {
     }
 
     pub async fn restart_core(&self) -> Result<CoreStatus, String> {
+        let _guard = self.core_op_lock.lock().await;
         // A failed stop must not block the restart: the spawn below reports the
         // real problem if the port is still held.
-        if let Err(err) = self.stop_core().await {
+        if let Err(err) = self.stop_core_locked().await {
             log::warn!("重启前停止内核失败，继续尝试启动: {err}");
         }
-        self.start_core().await
+        // Brief grace period for Windows sockets / Wintun handles to finish releasing.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.start_core_locked().await
     }
 
     /* ----------------------------- settings ----------------------------- */

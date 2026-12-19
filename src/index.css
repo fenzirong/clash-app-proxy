@@ -187,11 +187,11 @@
     background: transparent;
   }
 
-  /* Reserve the gutter so page switches do not shift the layout. */
+  /* Reserve the gutter so page switches do not shift the layout.
+   * Keep overscroll chaining intact so nested containers never swallow mouse-wheel scrolling. */
   .scroll-area {
     overflow: auto;
     scrollbar-gutter: stable;
-    overscroll-behavior: contain;
   }
 
   .scroll-area-thin::-webkit-scrollbar {

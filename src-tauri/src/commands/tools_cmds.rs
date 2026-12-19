@@ -42,7 +42,7 @@
 //! design — an untouched settings file means "defaults" — so they (and
 //! `check_ip_info` / `check_connectivity`) return the value wrapped in `Ok`.
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::core::AppState;
 use crate::models::{
@@ -174,12 +174,38 @@ pub fn is_elevated(state: State<'_, AppState>) -> bool {
 
 /// Relaunch through the native Windows UAC prompt.
 ///
-/// `Ok(true)` means the elevated copy started; the caller must stop the current
-/// core and close this instance, because two copies cannot share the mixed port.
+/// Stops the current core first, releases the single-instance guard so the new
+/// elevated process can take over immediately, and exits this instance once the
+/// elevated copy has been spawned so two copies never run side by side.
 /// The consent dialog is never bypassed — declining surfaces as an `Err`.
 #[tauri::command]
-pub async fn relaunch_as_admin(state: State<'_, AppState>) -> Result<bool, String> {
-    state.relaunch_as_admin().await
+pub async fn relaunch_as_admin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    if let Err(err) = state.stop_core().await {
+        log::warn!("提权重启前停止当前内核失败: {err}");
+    }
+
+    crate::release_single_instance_guard();
+
+    match state.relaunch_as_admin().await {
+        Ok(true) => {
+            let exit_app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                // Give the IPC response a brief moment to reach the frontend before exiting.
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                exit_app.exit(0);
+            });
+            Ok(true)
+        }
+        other => {
+            // Re-acquire the guard when elevation was declined or failed so this
+            // still-running instance remains protected against duplicates.
+            let _ = crate::acquire_single_instance_guard();
+            other
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------- *

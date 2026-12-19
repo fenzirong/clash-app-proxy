@@ -32,6 +32,11 @@ pub mod tray;
 /// Build and run the Tauri application.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if !acquire_single_instance_guard_with_retry() {
+        focus_existing_window();
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         // Single shared state: the core engine holds the settings, the profile
@@ -223,6 +228,7 @@ pub fn run() {
                 use tauri::Manager;
 
                 app_handle.state::<core::AppState>().shutdown_blocking();
+                release_single_instance_guard();
             }
         });
 }
@@ -258,5 +264,141 @@ fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 log::warn!("最小化到托盘失败: {err}");
             }
         }
+    }
+}
+
+/* ------------------------------------------------------------------------- *
+ * Single-instance guard (Windows native named mutex, zero extra crates)
+ * ------------------------------------------------------------------------- */
+
+#[cfg(target_os = "windows")]
+mod single_instance {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_RESTORE: i32 = 9;
+
+    static MUTEX_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn acquire() -> bool {
+        if MUTEX_HANDLE.load(Ordering::SeqCst) != 0 {
+            return true;
+        }
+        let name = wide("Local\\ClashAppProxy.SingleInstance");
+        // SAFETY: `name` is a valid NUL-terminated UTF-16 buffer for the duration of the call.
+        let handle = unsafe { CreateMutexW(ptr::null(), 1, name.as_ptr()) };
+        if handle.is_null() {
+            // Do not block startup if Windows refuses mutex creation for any reason.
+            return true;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return false;
+        }
+        MUTEX_HANDLE.store(handle as usize, Ordering::SeqCst);
+        true
+    }
+
+    pub fn acquire_with_retry() -> bool {
+        // Retry briefly so an elevated relaunch can take over smoothly while the
+        // previous instance finishes exiting.
+        for attempt in 0..15 {
+            if acquire() {
+                return true;
+            }
+            if attempt + 1 < 15 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        false
+    }
+
+    pub fn release() {
+        let raw = MUTEX_HANDLE.swap(0, Ordering::SeqCst);
+        if raw != 0 {
+            // SAFETY: `raw` was returned by `CreateMutexW` and swapped out atomically once.
+            unsafe {
+                CloseHandle(raw as *mut c_void);
+            }
+        }
+    }
+
+    pub fn focus_existing_window() {
+        let title = wide("Clash App Proxy");
+        // SAFETY: `title` is a valid NUL-terminated UTF-16 string.
+        unsafe {
+            let hwnd = FindWindowW(ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+/// Acquire the process-wide single-instance guard (returns `false` if another
+/// instance is already active on Windows).
+pub(crate) fn acquire_single_instance_guard() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        single_instance::acquire()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+fn acquire_single_instance_guard_with_retry() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        single_instance::acquire_with_retry()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// Release the single-instance guard before exiting or handing off to an
+/// elevated relaunch.
+pub(crate) fn release_single_instance_guard() {
+    #[cfg(target_os = "windows")]
+    {
+        single_instance::release();
+    }
+}
+
+fn focus_existing_window() {
+    #[cfg(target_os = "windows")]
+    {
+        single_instance::focus_existing_window();
     }
 }

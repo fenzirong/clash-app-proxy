@@ -400,7 +400,7 @@ export default function Layout({ children }: LayoutProps) {
       </aside>
 
       {/* ====================================================== main column */}
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {/* mobile header */}
         <header className="flex shrink-0 items-center gap-2.5 border-b border-border bg-background/85 px-3 pb-2 pt-safe backdrop-blur-xl md:hidden">
           <div className="flex h-12 min-w-0 flex-1 items-center gap-2.5">
@@ -450,7 +450,7 @@ export default function Layout({ children }: LayoutProps) {
         {/* routed page */}
         <main
           ref={scrollRef}
-          className="flex-1 overflow-y-auto scroll-area px-3 pb-4 pt-3 md:px-6 md:pb-8 md:pt-6"
+          className="min-h-0 flex-1 overflow-y-auto scroll-area px-3 pb-4 pt-3 md:px-6 md:pb-8 md:pt-6"
         >
           <div className="mx-auto w-full max-w-6xl animate-fade-in">{children}</div>
         </main>

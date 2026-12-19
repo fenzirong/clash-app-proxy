@@ -587,7 +587,7 @@ export default function Proxies() {
   const refreshing = tab === 'nodes' ? loading : providersLoading;
 
   return (
-    <div className="scroll-area h-full">
+    <div>
       <div className="mx-auto w-full max-w-[1440px] px-4 py-4 sm:px-6 sm:py-5">
         {/* header */}
         <div className="flex flex-wrap items-start gap-3">

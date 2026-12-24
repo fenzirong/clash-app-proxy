@@ -25,6 +25,7 @@ export default function ElevationBanner({ className = '' }: { className?: string
   const { t } = useT();
 
   const settings = useAppStore((state) => state.settings);
+  const coreStatus = useAppStore((state) => state.coreStatus);
   const stopCore = useAppStore((state) => state.stopCore);
   const showToast = useAppStore((state) => state.showToast);
 
@@ -71,7 +72,11 @@ export default function ElevationBanner({ className = '' }: { className?: string
     }
   }, [showToast, stopCore]);
 
-  if (probe !== 'restricted' || !settings?.tunEnabled) {
+  const degraded = coreStatus?.tunDegraded === true;
+
+  // Degraded mode is reported by the backend and is authoritative: show the
+  // banner right away even while the elevation probe is still pending.
+  if (!settings?.tunEnabled || (!degraded && probe !== 'restricted')) {
     return null;
   }
 
@@ -87,10 +92,10 @@ export default function ElevationBanner({ className = '' }: { className?: string
 
       <div className="min-w-0 flex-1">
         <p className="text-[12.5px] font-medium leading-tight text-amber-800 dark:text-amber-200">
-          {t('elevate.title')}
+          {t(degraded ? 'elevate.degradedTitle' : 'elevate.title')}
         </p>
         <p className="mt-1 text-[11.5px] leading-relaxed text-amber-700/90 dark:text-amber-300/90">
-          {t('elevate.desc')}
+          {t(degraded ? 'elevate.degradedDesc' : 'elevate.desc')}
         </p>
       </div>
 

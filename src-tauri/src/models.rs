@@ -331,6 +331,12 @@ pub struct CoreStatus {
     pub platform: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// `true` when TUN was switched off in the runtime config because the
+    /// process is not elevated (system-proxy mode is used instead). Persisted
+    /// `settings.tun_enabled` is never modified by the degradation; elevating
+    /// and restarting the core restores TUN.
+    #[serde(default)]
+    pub tun_degraded: bool,
 }
 
 impl CoreStatus {
@@ -345,6 +351,7 @@ impl CoreStatus {
             uptime_seconds: 0,
             platform: std::env::consts::OS.to_string(),
             last_error: None,
+            tun_degraded: false,
         }
     }
 }
@@ -894,6 +901,48 @@ mod tests {
         assert!(json.contains("\"proxyMode\":\"rule\""));
         assert!(json.contains("\"tunStack\":\"mixed\""));
         assert!(json.contains("\"autoStartCore\":true"));
+    }
+
+    #[test]
+    fn fresh_settings_auto_start_the_core() {
+        // Out of the box (no settings.json yet) the core starts with the app,
+        // matching Clash Verge Rev. A saved settings.json still wins because it
+        // is deserialized over these defaults.
+        assert!(AppSettings::default().auto_start_core);
+    }
+
+    #[test]
+    fn core_status_tun_degraded_is_camel_case_and_defaults_to_false() {
+        let status = CoreStatus::stopped("/tmp/mihomo", "http://127.0.0.1:9090");
+        assert!(!status.tun_degraded);
+        let json = serde_json::to_string(&status).expect("serialize status");
+        assert!(
+            json.contains("\"tunDegraded\":false"),
+            "missing tunDegraded: {json}"
+        );
+
+        let degraded = CoreStatus {
+            tun_degraded: true,
+            ..CoreStatus::stopped("/tmp/mihomo", "http://127.0.0.1:9090")
+        };
+        let json = serde_json::to_string(&degraded).expect("serialize degraded status");
+        assert!(
+            json.contains("\"tunDegraded\":true"),
+            "missing tunDegraded: {json}"
+        );
+
+        // A status JSON written by an older build has no `tunDegraded` key.
+        let legacy = r#"{
+            "running": false,
+            "version": "",
+            "corePath": "",
+            "coreFound": false,
+            "controllerUrl": "http://127.0.0.1:9090",
+            "uptimeSeconds": 0,
+            "platform": "windows"
+        }"#;
+        let parsed: CoreStatus = serde_json::from_str(legacy).expect("legacy status");
+        assert!(!parsed.tun_degraded);
     }
 
     #[test]

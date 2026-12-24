@@ -82,7 +82,9 @@ pub struct TrayStateEvent {
 }
 
 impl TrayStateEvent {
-    fn ok(action: &'static str) -> Self {
+    /// Successful state change (also used by the boot / watchdog tasks in
+    /// `lib.rs`, which live outside this module).
+    pub fn ok(action: &'static str) -> Self {
         Self {
             action,
             ok: true,
@@ -90,7 +92,8 @@ impl TrayStateEvent {
         }
     }
 
-    fn failed(action: &'static str, message: String) -> Self {
+    /// Failed state change (also used by the boot / watchdog tasks in `lib.rs`).
+    pub fn failed(action: &'static str, message: String) -> Self {
         Self {
             action,
             ok: false,

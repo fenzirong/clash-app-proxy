@@ -230,6 +230,11 @@ let listenerAttached = false;
 let trayListenerAttached = false;
 let trayUnlisten: (() => void) | null = null;
 let initPromise: Promise<void> | null = null;
+/**
+ * One-shot guard: the "TUN degraded to system-proxy fallback" notice is shown
+ * at most once per session, so repeated boot/recovery events stay quiet.
+ */
+let degradedToastShown = false;
 
 const isBrowser = typeof window !== 'undefined';
 
@@ -312,6 +317,89 @@ function handleStateChanged(): void {
 }
 
 /**
+ * Surface the TUN fallback state as a one-time, non-intrusive warning.
+ *
+ * The boot pipeline keeps the core running on system proxy when TUN cannot be
+ * brought up (missing administrator rights) and reports that through
+ * `coreStatus.tunDegraded`. The persistent banner in ElevationBanner explains
+ * how to fix it; this notice only makes sure the user notices on boot.
+ */
+function maybeNotifyTunDegraded(): void {
+  if (degradedToastShown) return;
+  const state = useAppStore.getState();
+  if (state.coreStatus?.tunDegraded !== true) return;
+
+  degradedToastShown = true;
+  state.showToast({ key: 'elevate.degradedToast', tone: 'warning' });
+}
+
+/**
+ * Dispatch one payload received on `TRAY_STATE_EVENT`.
+ *
+ * Besides tray menu actions, the backend boot pipeline and the core watchdog
+ * emit lifecycle events on the same channel:
+ *  - `boot`           — the auto-start boot sequence finished;
+ *  - `core_recovered` — the watchdog restarted a crashed core;
+ *  - `core_crashed`   — the watchdog saw the core exit unexpectedly.
+ *
+ * Those are state transitions rather than tray failures, so they get their
+ * own refresh + toast handling and never fall through to the generic path.
+ */
+async function handleTrayStateEvent(payload: TrayStatePayload): Promise<void> {
+  const state = useAppStore.getState();
+  const action = payload.action;
+
+  if (action === 'boot' || action === 'core_recovered') {
+    // Refresh the core status first: refreshTelemetry checks `coreStatus.running`
+    // and the proxy groups are only meaningful once the controller is up.
+    await state.refreshCoreStatus();
+    await Promise.allSettled([state.refreshProxyGroups(), state.refreshTelemetry()]);
+
+    if (action === 'core_recovered') {
+      state.showToast({ key: 'toast.coreRecovered', tone: 'success' });
+    } else {
+      // A failed boot carries its reason in `message`; a successful boot is
+      // silent unless TUN could not start and the core fell back gracefully.
+      if (payload.ok === false && payload.message) {
+        state.showToast({ text: payload.message, tone: 'error' });
+      }
+      maybeNotifyTunDegraded();
+    }
+    return;
+  }
+
+  if (action === 'core_crashed') {
+    state.showToast({
+      key: 'toast.coreCrashed',
+      vars: { message: payload.message ?? '' },
+      tone: 'error',
+    });
+    await state.refreshCoreStatus();
+    return;
+  }
+
+  // The tray drives the core, proxy mode and system proxy without focus ever
+  // landing on the window, so it must also explain what happened: a failed
+  // tray action was previously completely silent.
+  if (payload.ok === false) {
+    state.showToast({
+      text:
+        payload.message ??
+        `托盘操作失败${payload.action ? `（${payload.action}）` : ''}`,
+      tone: 'error',
+    });
+  } else if (payload.message) {
+    state.showToast({ text: payload.message, tone: 'info' });
+  }
+
+  // Tray toggles change core / settings state out-of-band: re-sync fully.
+  // syncFromBackend already re-reads core status, settings, the per-app
+  // config, profiles and the proxy groups.
+  void state.syncFromBackend();
+  void state.refreshTelemetry();
+}
+
+/**
  * Subscribe to the Rust tray channel.
  *
  * The Tauri API module is imported lazily so a plain browser preview (`pnpm dev`
@@ -327,27 +415,7 @@ async function attachTrayListener(): Promise<void> {
     const { listen } = await import('@tauri-apps/api/event');
     trayUnlisten = await listen(TRAY_STATE_EVENT, (event) => {
       const payload = (event?.payload ?? {}) as TrayStatePayload;
-      const state = useAppStore.getState();
-
-      // The tray drives the core, proxy mode and system proxy without focus
-      // ever landing on the window, so it must also explain what happened:
-      // a failed tray action was previously completely silent.
-      if (payload.ok === false) {
-        state.showToast({
-          text:
-            payload.message ??
-            `托盘操作失败${payload.action ? `（${payload.action}）` : ''}`,
-          tone: 'error',
-        });
-      } else if (payload.message) {
-        state.showToast({ text: payload.message, tone: 'info' });
-      }
-
-      // Tray toggles change core / settings state out-of-band: re-sync fully.
-      // syncFromBackend already re-reads core status, settings, the per-app
-      // config, profiles and the proxy groups.
-      void state.syncFromBackend();
-      void state.refreshTelemetry();
+      void handleTrayStateEvent(payload);
     });
   } catch {
     // Older shells may not expose the event plugin; the app still works.
@@ -400,6 +468,18 @@ export const useAppStore = create<AppStore>()((set, get) => ({
     initPromise = (async () => {
       set({ initializing: true, loading: true });
 
+      if (isBrowser && !listenerAttached) {
+        window.addEventListener(CLASH_STATE_EVENT, handleStateChanged);
+        listenerAttached = true;
+      }
+
+      // Attach the Rust event listener BEFORE the first snapshot. The backend
+      // boot pipeline may emit `boot` / `core_recovered` / `core_crashed` while
+      // the requests below are still in flight; a listener registered after
+      // them would miss those events for good. `attachTrayListener` never
+      // rejects, so an older shell without the event plugin still boots.
+      await attachTrayListener();
+
       await Promise.allSettled([
         get().refreshSettings(),
         get().refreshCoreStatus(),
@@ -409,15 +489,12 @@ export const useAppStore = create<AppStore>()((set, get) => ({
         get().refreshDiscoveredApps(false),
       ]);
 
-      if (isBrowser && !listenerAttached) {
-        window.addEventListener(CLASH_STATE_EVENT, handleStateChanged);
-        listenerAttached = true;
-      }
-
-      // Tray toggles arrive on a separate Rust channel; attach lazily.
-      void attachTrayListener();
-
       set({ initializing: false, loading: false, initialized: true });
+
+      // Covers the case where the backend booted the core before this webview
+      // existed: the `boot` event is gone, but the first status snapshot still
+      // carries `tunDegraded`. The module-level guard keeps it to one toast.
+      maybeNotifyTunDegraded();
 
       if (get().coreStatus?.running) {
         startTrafficPolling();

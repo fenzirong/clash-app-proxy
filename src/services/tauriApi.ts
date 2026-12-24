@@ -169,6 +169,9 @@ async function androidCoreStatus(bridge: ClashAndroidBridgeApi): Promise<CoreSta
     controllerUrl: `http://127.0.0.1:${settings.controllerPort}`,
     uptimeSeconds: typeof raw.uptimeSeconds === 'number' ? raw.uptimeSeconds : 0,
     platform: 'android',
+    // Android's VpnService owns the tunnel and needs no elevation, so the
+    // desktop TUN fallback state never applies here.
+    tunDegraded: false,
   };
 
   const lastError = firstString(raw.lastError);
@@ -1201,6 +1204,7 @@ function mockCoreStatus(): CoreStatus {
     controllerUrl: `http://127.0.0.1:${state.settings.controllerPort}`,
     uptimeSeconds: uptime,
     platform: detectPlatform(),
+    tunDegraded: false,
   };
 }
 

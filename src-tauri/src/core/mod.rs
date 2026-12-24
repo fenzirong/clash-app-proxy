@@ -1403,6 +1403,10 @@ pub struct AppState {
     /// Whether *we* flipped the OS proxy, so shutdown never clears a proxy the
     /// user configured by hand.
     system_proxy_active: AtomicBool,
+    /// Whether the core is *supposed* to be running. Set on a successful start,
+    /// cleared by an explicit stop / shutdown; the desktop crash watchdog uses
+    /// it to tell "the user stopped the core" apart from "the core died".
+    desired_running: AtomicBool,
     /// Serialises start / stop / restart so rapid clicks or overlapping tray + UI
     /// calls can never spawn two `mihomo` child processes at the same time.
     core_op_lock: tokio::sync::Mutex<()>,
@@ -1456,6 +1460,7 @@ impl AppState {
             controller: Mutex::new(controller),
             runtime_yaml: Mutex::new(String::new()),
             system_proxy_active: AtomicBool::new(false),
+            desired_running: AtomicBool::new(false),
             core_op_lock: tokio::sync::Mutex::new(()),
         }
     }
@@ -1553,6 +1558,18 @@ impl AppState {
     /// per-app config. Returns the YAML and the file it was written to.
     fn refresh_runtime_config(&self) -> Result<(String, PathBuf), String> {
         let settings = self.settings_snapshot();
+        self.refresh_runtime_config_with_settings(&settings)
+    }
+
+    /// Regenerate `runtime-config.yaml` using an *effective* copy of `settings`.
+    ///
+    /// Used by the TUN degradation path in [`Self::start_core_locked`]: the
+    /// runtime config is written with `tun_enabled = false` while the persisted
+    /// user setting stays untouched.
+    fn refresh_runtime_config_with_settings(
+        &self,
+        settings: &AppSettings,
+    ) -> Result<(String, PathBuf), String> {
         let app_proxy = self.app_proxy_snapshot();
         let user_rules = self.user_rules_snapshot();
         let dns = self.dns_snapshot();
@@ -1571,7 +1588,7 @@ impl AppState {
 
         let merged = merge_runtime_config_full(
             &base_yaml,
-            &settings,
+            settings,
             &app_proxy,
             &user_rules,
             &dns,
@@ -1610,6 +1627,39 @@ impl AppState {
         Ok(())
     }
 
+    /* ------------------------- lifecycle helpers ------------------------ */
+
+    /// Whether the core is supposed to be running (successful start, no explicit
+    /// stop / shutdown since). The watchdog only recovers cores in this state.
+    pub fn is_desired_running(&self) -> bool {
+        self.desired_running.load(Ordering::SeqCst)
+    }
+
+    /// Whether the `mihomo` child process is currently alive.
+    pub fn is_core_running(&self) -> bool {
+        self.mihomo.is_running()
+    }
+
+    /// Clear the "should be running" intent, e.g. after recovery failed.
+    pub fn mark_desired_stopped(&self) {
+        self.desired_running.store(false, Ordering::SeqCst);
+    }
+
+    /// Best-effort OS proxy disable used by the crash watchdog, so an unexpected
+    /// core crash can never leave the machine pointing at a dead local port.
+    ///
+    /// Failures are logged, never propagated: the watchdog must keep running and
+    /// the user must not lose the rest of the recovery flow because a registry
+    /// write failed.
+    pub fn disable_system_proxy_best_effort(&self) {
+        let settings = self.settings_snapshot();
+        if self.system_proxy_active.load(Ordering::SeqCst) || settings.system_proxy {
+            if let Err(err) = self.apply_system_proxy_internal(false, settings.mixed_port) {
+                log::warn!("崩溃看门狗停用系统代理失败: {err}");
+            }
+        }
+    }
+
     /// Data directory, exposed for "open folder" style commands.
     pub fn data_dir(&self) -> PathBuf {
         self.config.data_dir().to_path_buf()
@@ -1631,6 +1681,8 @@ impl AppState {
     ///   crash plus restart the registry can still point at a port nothing is
     ///   listening on, and every HTTP client on the machine would fail to connect.
     pub fn shutdown_blocking(&self) {
+        self.desired_running.store(false, Ordering::SeqCst);
+
         if let Err(err) = self.mihomo.stop() {
             log::warn!("退出时停止内核失败: {err}");
         }
@@ -1668,12 +1720,60 @@ impl AppState {
         let controller_url = format!("http://127.0.0.1:{}", settings.controller_port);
 
         if self.mihomo.is_running() {
+            self.desired_running.store(true, Ordering::SeqCst);
             return Ok(self.mihomo.status(&controller_url));
         }
 
         // Always regenerate before spawning so the core reads the current
         // settings, the active profile and the injected per-app rules.
-        let (_, runtime_path) = self.refresh_runtime_config()?;
+        //
+        // Desktop: TUN creates a virtual adapter and rewrites the routing table,
+        // which needs elevation. Without it the core would fail to start with a
+        // fatal tun error, so degrade the *effective* config to `tun_enabled =
+        // false` for this run only (the persisted setting is left untouched so
+        // the user's choice survives an elevation round-trip) and flag the
+        // degraded status in CoreStatus for the UI.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let (_, runtime_path) = if settings.tun_enabled && !tools::is_elevated() {
+            let mut effective = settings.clone();
+            effective.tun_enabled = false;
+            self.mihomo.set_tun_degraded(true);
+            log::warn!(
+                "TUN 模式需要管理员/root 权限，本次已降级为普通代理模式启动（设置中的 TUN 开关保持不变）"
+            );
+            self.refresh_runtime_config_with_settings(&effective)?
+        } else {
+            self.mihomo.set_tun_degraded(false);
+            self.refresh_runtime_config()?
+        };
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let (_, runtime_path) = {
+            self.mihomo.set_tun_degraded(false);
+            self.refresh_runtime_config()?
+        };
+
+        // Desktop: fail fast when something else already owns the controller
+        // port. Without this pre-check the boot loop below burns the full
+        // controller budget waiting for a port that can never answer.
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        match std::net::TcpListener::bind(("127.0.0.1", settings.controller_port)) {
+            Ok(listener) => drop(listener),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                let message = format!(
+                    "控制端口 127.0.0.1:{} 已被其他程序占用，无法启动内核。请关闭占用该端口的程序，或在设置中修改控制端口后重试",
+                    settings.controller_port
+                );
+                self.mihomo.set_last_error(message.clone());
+                log::error!("内核启动失败: {message}");
+                return Err(message);
+            }
+            Err(err) => {
+                log::debug!(
+                    "控制端口 {} 预检查未能绑定（交由内核启动阶段处理）: {err}",
+                    settings.controller_port
+                );
+            }
+        }
         let data_dir = self.config.data_dir().to_path_buf();
 
         self.mihomo
@@ -1683,6 +1783,7 @@ impl AppState {
         // Mobile hosts return a non-running status here (the VpnService owns the
         // core); report it instead of pretending the desktop flow ran.
         if !self.mihomo.is_running() {
+            self.desired_running.store(true, Ordering::SeqCst);
             return Ok(self.mihomo.status(&controller_url));
         }
 
@@ -1716,6 +1817,7 @@ impl AppState {
                     log::warn!("启用系统代理失败: {err}");
                 }
             }
+            self.desired_running.store(true, Ordering::SeqCst);
             return Ok(self.mihomo.status(&controller_url));
         }
 
@@ -1742,11 +1844,16 @@ impl AppState {
     }
 
     pub async fn stop_core(&self) -> Result<CoreStatus, String> {
+        // Record the user's intent *before* waiting on the operation lock, so a
+        // watchdog tick that is already in flight sees the stop and does not
+        // mistake it for a crash.
+        self.desired_running.store(false, Ordering::SeqCst);
         let _guard = self.core_op_lock.lock().await;
         self.stop_core_locked().await
     }
 
     async fn stop_core_locked(&self) -> Result<CoreStatus, String> {
+        self.desired_running.store(false, Ordering::SeqCst);
         self.mihomo.stop()?;
 
         // Same reasoning as `set_system_proxy(false)`: the atomic flag is

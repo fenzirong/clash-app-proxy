@@ -40,6 +40,9 @@ use std::time::Instant;
 use std::io::{BufRead, BufReader, Read};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::time::Duration;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::{Command, Stdio};
 
 use crate::models::CoreStatus;
@@ -53,6 +56,12 @@ pub const CORE_MISSING_MESSAGE: &str =
 
 /// Shown on mobile, where no desktop child process exists.
 pub const MOBILE_HOST_NOTE: &str = "移动端由系统 VpnService 托管内核，无桌面子进程";
+
+/// PID record written to `<data_dir>/mihomo.pid` while a desktop child runs.
+///
+/// Plain decimal PID, no trailing newline. Read by [`cleanup_stale_pid`] on the
+/// next launch to reap an orphan left behind by a crash.
+pub const PID_FILE_NAME: &str = "mihomo.pid";
 
 /// How many output lines stay resident for error reporting.
 const RECENT_LOG_CAPACITY: usize = 100;
@@ -301,6 +310,11 @@ pub struct MihomoManager {
     version: Mutex<String>,
     core_path: Mutex<Option<PathBuf>>,
     last_error: Mutex<Option<String>>,
+    /// `<data_dir>/mihomo.pid` written for the currently tracked child.
+    pid_file: Mutex<Option<PathBuf>>,
+    /// `true` while TUN is switched off in the runtime config because the
+    /// process lacks the privileges to open a TUN device.
+    tun_degraded: Mutex<bool>,
 }
 
 impl MihomoManager {
@@ -311,6 +325,8 @@ impl MihomoManager {
             version: Mutex::new(String::new()),
             core_path: Mutex::new(None),
             last_error: Mutex::new(None),
+            pid_file: Mutex::new(None),
+            tun_degraded: Mutex::new(false),
         }
     }
 
@@ -426,6 +442,11 @@ impl MihomoManager {
             // Zip / tarball installs lose the executable bit.
             ensure_executable(&core);
 
+            // Pre-flight: `mihomo -t` rejects a broken profile / override YAML
+            // in about a second, with the core's own error line, instead of
+            // spawning a process that dies instantly after boot.
+            validate_config(&core, data_dir, config_path)?;
+
             let probed = probe_version(&core);
             if !probed.is_empty() {
                 *lock(&self.version) = probed;
@@ -463,6 +484,18 @@ impl MihomoManager {
                 spawn_output_reader(stderr, "stderr");
             }
 
+            // Record the PID so a crash cannot leave an orphan `mihomo` holding
+            // the mixed / controller ports for the next launch.
+            let pid = child.id();
+            let pid_path = data_dir.join(PID_FILE_NAME);
+            match std::fs::write(&pid_path, pid.to_string()) {
+                Ok(()) => *lock(&self.pid_file) = Some(pid_path),
+                Err(err) => {
+                    log::warn!("写入内核 PID 文件失败({}): {err}", pid_path.display());
+                    *lock(&self.pid_file) = None;
+                }
+            }
+
             *lock(&self.child) = Some(child);
             *lock(&self.started_at) = Some(Instant::now());
             *lock(&self.last_error) = None;
@@ -484,10 +517,22 @@ impl MihomoManager {
         Ok(self.status(controller_url))
     }
 
+    /// Remove `<data_dir>/mihomo.pid` if this manager wrote one.
+    fn remove_pid_file(&self) {
+        if let Some(path) = lock(&self.pid_file).take() {
+            if let Err(err) = std::fs::remove_file(&path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("移除内核 PID 文件失败({}): {err}", path.display());
+                }
+            }
+        }
+    }
+
     /// Kill the child (if any) and clear the uptime clock.
     pub fn stop(&self) -> Result<(), String> {
         let taken = lock(&self.child).take();
         *lock(&self.started_at) = None;
+        self.remove_pid_file();
 
         match taken {
             Some(mut child) => {
@@ -528,7 +573,21 @@ impl MihomoManager {
             uptime_seconds,
             platform: std::env::consts::OS.to_string(),
             last_error: lock(&self.last_error).clone(),
+            tun_degraded: self.tun_degraded(),
         }
+    }
+
+    /* ---------------------------- TUN state ----------------------------- */
+
+    /// Mark whether TUN was switched off in the runtime config because the
+    /// process is not elevated. Surfaced through [`Self::status`].
+    pub fn set_tun_degraded(&self, degraded: bool) {
+        *lock(&self.tun_degraded) = degraded;
+    }
+
+    /// `true` while the core runs in degraded system-proxy mode.
+    pub fn tun_degraded(&self) -> bool {
+        *lock(&self.tun_degraded)
     }
 
     /* ------------------------------ output ------------------------------ */
@@ -810,6 +869,162 @@ fn probe_version(core: &Path) -> String {
 }
 
 /* ------------------------------------------------------------------------- *
+ * Stale PID cleanup
+ * ------------------------------------------------------------------------- */
+
+/// Process names a stale `mihomo.pid` may legitimately refer to.
+///
+/// Exact, case-insensitive matches only: an unrelated process that recycled the
+/// PID, or a Verge-owned `verge-mihomo.exe`, must never be terminated.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const PID_PROCESS_NAMES: [&str; 6] = [
+    "mihomo",
+    "mihomo.exe",
+    "clash-meta",
+    "clash-meta.exe",
+    "clash",
+    "clash.exe",
+];
+
+/// Reap an orphan core left behind by a previous crashed run.
+///
+/// Reads `<data_dir>/mihomo.pid`. The recorded PID is terminated only when
+/// `sysinfo` reports it alive **and** its process name is one of
+/// [`PID_PROCESS_NAMES`]; a recycled or foreign PID is left untouched. The stale
+/// PID file is always removed afterwards (missing / unparsable / zero included).
+///
+/// Desktop only; a no-op on mobile, where no desktop child process exists.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn cleanup_stale_pid(data_dir: &Path) {
+    use sysinfo::{Pid, ProcessesToUpdate, System};
+
+    let pid_path = data_dir.join(PID_FILE_NAME);
+    let raw = match std::fs::read_to_string(&pid_path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                log::debug!("读取内核 PID 文件失败({}): {err}", pid_path.display());
+            }
+            return;
+        }
+    };
+
+    let pid = raw.trim().parse::<u32>().ok().filter(|pid| *pid != 0);
+    match pid {
+        Some(pid) => {
+            let mut system = System::new();
+            system.refresh_processes(ProcessesToUpdate::All, true);
+
+            if let Some(process) = system.process(Pid::from_u32(pid)) {
+                let name = process.name().to_string_lossy().trim().to_ascii_lowercase();
+                if PID_PROCESS_NAMES.contains(&name.as_str()) {
+                    log::warn!("发现上次运行遗留的内核进程 {name} (PID {pid})，正在终止");
+                    if process.kill() {
+                        // Give the OS a moment to release the mixed / controller
+                        // ports before the new core tries to bind them.
+                        for _ in 0..20 {
+                            std::thread::sleep(Duration::from_millis(100));
+                            system.refresh_processes(ProcessesToUpdate::All, true);
+                            if system.process(Pid::from_u32(pid)).is_none() {
+                                break;
+                            }
+                        }
+                    } else {
+                        log::warn!("无法终止遗留内核进程 {name} (PID {pid})，可能权限不足");
+                    }
+                } else {
+                    log::warn!(
+                        "内核 PID 文件指向的进程 {name} (PID {pid}) 不是 mihomo，已忽略并清理 PID 文件"
+                    );
+                }
+            }
+        }
+        None => log::warn!("忽略无效的内核 PID 文件({})", pid_path.display()),
+    }
+
+    match std::fs::remove_file(&pid_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => log::warn!("移除内核 PID 文件失败({}): {err}", pid_path.display()),
+    }
+}
+
+/// No-op on mobile: no desktop child process and no PID file.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn cleanup_stale_pid(_data_dir: &Path) {}
+
+/* ------------------------------------------------------------------------- *
+ * Pre-flight validation (`mihomo -t`)
+ * ------------------------------------------------------------------------- */
+
+/// Run `mihomo -t -d <data_dir> -f <config_path>` before a real start.
+///
+/// Catches a broken profile / override YAML with the core's own error line in
+/// the returned Chinese message instead of spawning a process that dies
+/// instantly. Desktop only; a no-op on mobile.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn validate_config(core: &Path, data_dir: &Path, config_path: &Path) -> Result<(), String> {
+    let mut command = Command::new(core);
+    command
+        .arg("-t")
+        .arg("-d")
+        .arg(data_dir)
+        .arg("-f")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // Same flag as the real launch: validation must not flash a console window.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = command
+        .output()
+        .map_err(|err| format!("无法执行 Mihomo 配置校验({}): {err}", core.display()))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let lines: Vec<String> = combined
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    let summary = summarize(&lines);
+    let hints = diagnosis_hints(&combined);
+
+    let mut message = String::from("内核配置校验未通过（mihomo -t）");
+    if let Some(code) = output.status.code() {
+        message.push_str(&format!("，退出码 {code}"));
+    }
+    if !summary.is_empty() {
+        message.push_str(": ");
+        message.push_str(&summary);
+    }
+    if !hints.is_empty() {
+        message.push_str("；诊断: ");
+        message.push_str(&hints.join("；"));
+    }
+    Err(message)
+}
+
+/// No-op on mobile: the platform embedder validates its own configs.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn validate_config(_core: &Path, _data_dir: &Path, _config_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/* ------------------------------------------------------------------------- *
  * Tests
  * ------------------------------------------------------------------------- */
 
@@ -1005,6 +1220,110 @@ mod tests {
             "the newest line must survive"
         );
         clear_recent_logs();
+    }
+
+    #[test]
+    fn tun_degraded_flag_roundtrips_into_status() {
+        let manager = MihomoManager::new();
+        assert!(!manager.tun_degraded());
+        assert!(!manager.status("http://127.0.0.1:9090").tun_degraded);
+
+        manager.set_tun_degraded(true);
+        assert!(manager.tun_degraded());
+        assert!(manager.status("http://127.0.0.1:9090").tun_degraded);
+
+        manager.set_tun_degraded(false);
+        assert!(!manager.status("http://127.0.0.1:9090").tun_degraded);
+    }
+
+    #[test]
+    fn cleanup_stale_pid_handles_missing_and_invalid_pid_files() {
+        let root = std::env::temp_dir()
+            .join("clash-app-proxy-pid-tests")
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let pid_path = root.join(PID_FILE_NAME);
+
+        // 1) Missing PID file: a silent no-op, nothing is created.
+        cleanup_stale_pid(&root);
+        assert!(!pid_path.exists(), "cleanup must not create a pid file");
+
+        // 2) Garbage content: never parsed as a PID, file is removed.
+        std::fs::write(&pid_path, "not-a-pid").expect("write garbage pid");
+        cleanup_stale_pid(&root);
+        assert!(!pid_path.exists(), "invalid pid file must be removed");
+
+        // 3) Zero is not a valid PID either.
+        std::fs::write(&pid_path, "0").expect("write zero pid");
+        cleanup_stale_pid(&root);
+        assert!(!pid_path.exists(), "zero pid file must be removed");
+
+        // 4) A PID that cannot exist on any supported OS (u32::MAX becomes -1
+        //    on Unix): treated as stale and removed without killing anything.
+        std::fs::write(&pid_path, u32::MAX.to_string()).expect("write dead pid");
+        cleanup_stale_pid(&root);
+        assert!(!pid_path.exists(), "stale pid file must be removed");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_config_rejects_an_unrunnable_binary() {
+        let root = std::env::temp_dir()
+            .join("clash-app-proxy-validate-tests")
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        let config = root.join("runtime-config.yaml");
+        std::fs::write(&config, "mixed-port: 7890\n").expect("write config");
+        let missing_core = root.join(if cfg!(windows) {
+            "definitely-missing-mihomo.exe"
+        } else {
+            "definitely-missing-mihomo"
+        });
+
+        let outcome = validate_config(&missing_core, &root, &config);
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let err = outcome.expect_err("a missing binary must fail validation");
+            assert!(err.contains("配置校验"), "unexpected message: {err}");
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            assert!(outcome.is_ok(), "mobile validate_config is a no-op");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_config_surfaces_the_core_error_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir()
+            .join("clash-app-proxy-validate-tests")
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&root).expect("create temp dir");
+
+        // A stand-in "core" that fails the way mihomo does on a broken YAML.
+        let fake_core = root.join("fake-mihomo");
+        std::fs::write(
+            &fake_core,
+            "#!/bin/sh\necho 'level=fatal msg=\"yaml: unmarshal errors\"' >&2\nexit 1\n",
+        )
+        .expect("write fake core");
+        std::fs::set_permissions(&fake_core, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake core");
+        let config = root.join("runtime-config.yaml");
+        std::fs::write(&config, "mixed-port: 7890\n").expect("write config");
+
+        let err = validate_config(&fake_core, &root, &config)
+            .expect_err("a non-zero exit must fail validation");
+        assert!(err.contains("内核配置校验未通过"), "unexpected message: {err}");
+        assert!(err.contains("unmarshal"), "core output missing: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

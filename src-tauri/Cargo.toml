@@ -1,6 +1,6 @@
 [package]
 name = "clash-app-proxy"
-version = "0.3.8"
+version = "0.4.0"
 description = "A modern cross-platform Clash GUI client with rule-mode per-app proxy routing"
 authors = ["Clash App Proxy contributors"]
 edition = "2021"

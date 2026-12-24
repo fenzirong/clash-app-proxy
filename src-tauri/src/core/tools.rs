@@ -155,7 +155,8 @@ mod windows_autostart {
         let exe = std::env::current_exe()
             .map_err(|err| format!("获取当前程序路径失败，无法设置开机自启: {err}"))?;
         // Quoted so a path with spaces (`C:\Program Files\...`) stays one token.
-        let command = format!("\"{}\"", exe.display());
+        // `--silent` boots straight into the tray: login must never flash a window.
+        let command = format!("\"{}\" --silent", exe.display());
 
         let (key, _) = hkcu
             .create_subkey(RUN_KEY)
@@ -213,8 +214,9 @@ mod linux_autostart {
                 .map_err(|err| format!("创建 autostart 目录失败({}): {err}", parent.display()))?;
         }
 
+        // `--silent` boots straight into the tray: login must never flash a window.
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Clash App Proxy\nComment=Clash GUI with rule-mode per-app proxy\nExec=\"{}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            "[Desktop Entry]\nType=Application\nName=Clash App Proxy\nComment=Clash GUI with rule-mode per-app proxy\nExec=\"{}\" --silent\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
             exe.display()
         );
         std::fs::write(&path, entry)

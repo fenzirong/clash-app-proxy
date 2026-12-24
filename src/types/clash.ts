@@ -361,6 +361,12 @@ export interface CoreStatus {
   uptimeSeconds: number;
   /** "windows" | "linux" | "android" | "macos". */
   platform: string;
+  /**
+   * True when TUN could not be started (no administrator rights) and the boot
+   * pipeline fell back to system-proxy mode. The core stays running, but
+   * without the virtual adapter. Absent/false means TUN is not degraded.
+   */
+  tunDegraded?: boolean;
   lastError?: string;
 }
 

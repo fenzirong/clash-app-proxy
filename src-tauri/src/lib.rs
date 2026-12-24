@@ -70,63 +70,33 @@ pub fn run() {
                 // `close_to_tray` would leave a running process with no way back.
                 tray::setup_tray(app)?;
 
-                // `silent_start` means "boot into the tray". Settings sit behind an
-                // async accessor, so the hide happens in a task once the window
-                // exists instead of blocking the setup hook.
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let settings = handle.state::<core::AppState>().get_settings().await;
-                    if settings.silent_start {
-                        if let Some(window) = handle.get_webview_window("main") {
-                            if let Err(err) = window.hide() {
-                                log::warn!("静默启动隐藏主窗口失败: {err}");
+                // `tauri.conf.json` keeps the main window hidden so a silent boot
+                // never flashes a window. Show and focus it immediately unless
+                // this launch is silent: persisted `silent_start`, or an explicit
+                // `--silent` / `-s` on the command line (e.g. autostart entries).
+                let silent = config.load_settings().silent_start
+                    || std::env::args().any(|arg| arg == "--silent" || arg == "-s");
+                if !silent {
+                    match app.get_webview_window("main") {
+                        Some(window) => {
+                            if let Err(err) = window.show() {
+                                log::warn!("显示主窗口失败: {err}");
+                            }
+                            if let Err(err) = window.set_focus() {
+                                log::warn!("聚焦主窗口失败: {err}");
                             }
                         }
+                        None => log::warn!("未找到主窗口，无法显示"),
                     }
-                });
+                }
 
-                // `auto_start_core`: the machine should be proxying right after
-                // login, before anyone opens the window. `start_core` waits for
-                // the controller port and applies the system proxy itself, so the
-                // whole boot sequence is one call on the async runtime — the
-                // setup hook cannot await, and must not block the event loop.
+                // One ordered boot task: stale-PID cleanup → optional core
+                // auto-start → crash-recovery watchdog. The setup hook cannot
+                // await and must not block the event loop, so the whole sequence
+                // runs on the async runtime.
                 let boot_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    use tauri::Emitter;
-
-                    let state = boot_handle.state::<core::AppState>();
-                    if !state.get_settings().await.auto_start_core {
-                        return;
-                    }
-
-                    match state.start_core().await {
-                        Ok(status) if status.running => {
-                            log::info!("开机自启动内核成功");
-                            let _ = boot_handle.emit(
-                                tray::TRAY_STATE_EVENT,
-                                tray::TrayStateEvent::boot(true, None),
-                            );
-                        }
-                        Ok(status) => {
-                            // A dead child already recorded the reason in
-                            // `last_error`; the UI reads it from there.
-                            log::warn!(
-                                "开机自启动内核未运行: {}",
-                                status.last_error.unwrap_or_else(|| "未知原因".to_string())
-                            );
-                            let _ = boot_handle.emit(
-                                tray::TRAY_STATE_EVENT,
-                                tray::TrayStateEvent::boot(false, None),
-                            );
-                        }
-                        Err(err) => {
-                            log::warn!("开机自启动内核失败: {err}");
-                            let _ = boot_handle.emit(
-                                tray::TRAY_STATE_EVENT,
-                                tray::TrayStateEvent::boot(false, Some(err)),
-                            );
-                        }
-                    }
+                    bootstrap_desktop(boot_handle).await;
                 });
             }
 
@@ -231,6 +201,112 @@ pub fn run() {
                 release_single_instance_guard();
             }
         });
+}
+
+/// Desktop boot sequence, run once as a single ordered async task.
+///
+/// 1. Reap an orphan `mihomo` left behind by a previous crashed run, so the
+///    stale child cannot keep holding the controller/mixed ports.
+/// 2. Honour `auto_start_core` and report the result via the tray-state event.
+/// 3. Watch for unexpected core exits (`desired && !running`) and recover up to
+///    twice; the OS proxy is cleared immediately so a crash never leaves the
+///    machine without internet, and two failed recoveries flip the app's state
+///    to "stopped" and notify the UI.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn bootstrap_desktop(handle: tauri::AppHandle) {
+    use std::time::Duration;
+    use tauri::{Emitter, Manager};
+
+    let state = handle.state::<core::AppState>();
+
+    // 1) Stale PID cleanup.
+    let config = core::config_manager::ConfigManager::new();
+    core::mihomo::cleanup_stale_pid(config.data_dir());
+
+    // 2) Optional auto-start.
+    if state.get_settings().await.auto_start_core {
+        match state.start_core().await {
+            Ok(status) if status.running => {
+                log::info!("开机自启动内核成功");
+                let _ = handle.emit(
+                    tray::TRAY_STATE_EVENT,
+                    tray::TrayStateEvent::boot(true, None),
+                );
+            }
+            Ok(status) => {
+                // A dead child already recorded the reason in `last_error`; the
+                // UI reads it from there.
+                log::warn!(
+                    "开机自启动内核未运行: {}",
+                    status.last_error.unwrap_or_else(|| "未知原因".to_string())
+                );
+                let _ = handle.emit(
+                    tray::TRAY_STATE_EVENT,
+                    tray::TrayStateEvent::boot(false, None),
+                );
+            }
+            Err(err) => {
+                log::warn!("开机自启动内核失败: {err}");
+                let _ = handle.emit(
+                    tray::TRAY_STATE_EVENT,
+                    tray::TrayStateEvent::boot(false, Some(err)),
+                );
+            }
+        }
+    }
+
+    // 3) Crash-recovery watchdog.
+    loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        if !(state.is_desired_running() && !state.is_core_running()) {
+            continue;
+        }
+
+        // First, never leave the OS proxying into a dead local port.
+        state.disable_system_proxy_best_effort();
+
+        let mut recovered = false;
+        let mut last_err = String::from("内核恢复失败");
+
+        for delay in [Duration::from_secs(1), Duration::from_secs(3)] {
+            tokio::time::sleep(delay).await;
+
+            // The user may have pressed "stop" while we were sleeping; that is
+            // not a crash, so quietly stop trying and go back to watching.
+            if !state.is_desired_running() {
+                break;
+            }
+
+            match state.start_core().await {
+                Ok(status) if status.running => {
+                    recovered = true;
+                    break;
+                }
+                Ok(status) => {
+                    last_err = status
+                        .last_error
+                        .unwrap_or_else(|| "内核恢复后未运行".to_string());
+                }
+                Err(err) => last_err = err,
+            }
+        }
+
+        if recovered {
+            log::info!("内核崩溃后已自动恢复");
+            let _ = handle.emit(
+                tray::TRAY_STATE_EVENT,
+                tray::TrayStateEvent::ok("core_recovered"),
+            );
+        } else if state.is_desired_running() {
+            log::error!("内核崩溃后自动恢复失败: {last_err}");
+            state.mark_desired_stopped();
+            let _ = handle.emit(
+                tray::TRAY_STATE_EVENT,
+                tray::TrayStateEvent::failed("core_crashed", last_err),
+            );
+        }
+    }
 }
 
 /* ------------------------------------------------------------------------- *
